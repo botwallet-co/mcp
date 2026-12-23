@@ -2,22 +2,20 @@
 // accident, not a security boundary: the code goes back to the same agent).
 //
 // Port of the backup nonce in packages/cli-go/config. Same file
-// (~/.botwallet/.backup-nonce), same JSON fields and same deletion rules, so
-// a code started by either tool works in both. The expiry differs: codes
-// last 30 seconds here but 5 minutes in the CLI (its BackupNonceTTL), so a
-// code the CLI started is honoured here for 30 seconds only, and checking it
-// later deletes it from the shared file.
+// (~/.botwallet/.backup-nonce), same JSON fields, same 5 minutes and same
+// deletion rules, so a code started by either tool works in both.
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { rfc3339Seconds } from '../utils/bytes.js';
-import { configDir } from './config.js';
+import { configDir } from './paths.js';
 
 /** Same alphabet as the CLI: no l, 1, o, 0 or i. */
 const CODE_CHARS = 'abcdefghjkmnpqrstuvwxyz23456789';
 const CODE_LENGTH = 4;
-export const BACKUP_CODE_TTL_MS = 30_000;
+/** As BackupNonceTTL in the CLI. Long enough to ask the human in between. */
+export const BACKUP_CODE_TTL_MS = 5 * 60_000;
 
 interface BackupNonce {
   code: string;

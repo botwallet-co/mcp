@@ -269,6 +269,27 @@ export interface GetPaymentRequestResponse {
   paid_by?: string;
 }
 
+/** A payment link as the public endpoint shows it to a payer. */
+export interface PublicPaylink {
+  request_id: string;
+  short_code?: string;
+  /** Who gets the money: the wallet that created the link. */
+  wallet_username?: string;
+  wallet_name?: string;
+  /** False once the owner removed that agent: nobody should pay it any more. */
+  wallet_active?: boolean;
+  /** In USD, without the fee. */
+  amount: number;
+  /** Written by the link's creator. */
+  description?: string | null;
+  status: string;
+  expires_at?: string | null;
+  deposit_address?: string | null;
+  line_items?: unknown;
+  is_fund_request?: boolean;
+  [key: string]: unknown;
+}
+
 export interface ListPaymentRequestsParams {
   status?: PaymentRequestStatus | 'all';
   limit?: number;
@@ -727,6 +748,8 @@ export interface DkgCompleteParams {
   session_id: string;
   agent_public_share: string;
   group_public_key: string;
+  /** Proof that the agent knows the secret behind agent_public_share (frost/key-proof.ts), base64 */
+  agent_share_proof: string;
 }
 
 export interface DkgCompleteResponse {

@@ -7,6 +7,8 @@
 //   - Until Key 1's partial signature reaches the server, nothing was sent.
 //   - After that, a lost or unclear answer means the transfer may have gone
 //     through, so the agent is told to check its status, not to pay again.
+//   - A tool call the MCP client cancels stops right before Key 1 signs.
+//     After that it finishes, as the transfer may already be on its way.
 // A transfer the server sent that Solana hasn't confirmed yet
 // (SUBMISSION_UNCONFIRMED) is not a failure: it is reported as pending, with
 // its Solana signature and the tool that shows how it ends.
@@ -26,10 +28,18 @@ import {
 } from '../sdk/index.js';
 import { formatResult } from '../utils/tool-result.js';
 import { noSeedError } from '../utils/errors.js';
-import { frostSignAndSubmit, SubmitOutcomeUnknownError, type SigningCheck } from '../frost/index.js';
-import { TransactionCheckError, type TransferKind } from '../solana/index.js';
-import { loadSeed } from '../config/index.js';
+import { withUntrustedName } from '../utils/untrusted.js';
 import {
+  frostSignAndSubmit,
+  SigningCancelledError,
+  stopIfCancelled,
+  SubmitOutcomeUnknownError,
+  type SigningCheck,
+} from '../frost/index.js';
+import { TransactionCheckError } from '../solana/index.js';
+import { loadSeed, type AgreedKind, type AgreedTransfer } from '../config/index.js';
+import {
+  agreementError,
   alreadySigningError,
   notSentError,
   outcomeUnknownError,
@@ -38,12 +48,13 @@ import {
   unreadableConfigError,
   type TransferRef,
 } from './results.js';
-import { agreedTransferFor, forgetAgreedTransfer } from './agreed-transfers.js';
-import { expectedTransfer, localWalletAddress } from './signing-check.js';
+import { Agreement, type StatedTransfer } from './agreement.js';
+import { cancelledError } from './cancelled.js';
+import { localWalletAddress } from './wallet-address.js';
 import { withSigningLock, SigningInProgressError } from './signing-lock.js';
 
 export interface TransferFlow {
-  kind: Exclude<TransferKind, 'x402'>;
+  kind: Exclude<AgreedKind, 'x402'>;
   noun: string;
   /** confirm_payment / confirm_withdrawal: builds the transaction to sign. */
   confirm(sdk: BotWallet, id: string): Promise<Record<string, unknown>>;
@@ -143,9 +154,10 @@ function ownerSigningError(flow: TransferFlow, id: string, error: unknown, ref: 
 /** The transfer is already being sent, or an earlier attempt was interrupted. */
 export function inProgressError(flow: TransferFlow, id: string, ref: TransferRef): ToolResult {
   return outcomeUnknownError(
-    `This ${flow.noun} is already being sent, or an earlier attempt to send it was interrupted. It may have gone through.`,
-    `Do not call ${flow.startTool} again for it. Check ${flow.checkTool}: "completed" means it went through. ` +
-    'If it stays "pending", tell your owner.',
+    `This ${flow.noun} is being sent right now, or an earlier attempt to send it was interrupted. It may have gone through.`,
+    `Do not call ${flow.startTool} again for it. In about a minute, check ${flow.checkTool}: "completed" means it went ` +
+    `through. If it stays "pending", call ${flow.confirmTool} again with this transaction_id: Botwallet knows whether it ` +
+    'was sent, and never sends it twice.',
     ref,
     { check_tool: flow.checkTool, check_args: flow.checkArgs(id) },
   );
@@ -167,20 +179,19 @@ function listedAsFailed(flow: TransferFlow, error: unknown, ref: TransferRef, re
 /**
  * The answer to a repeated request (same idempotency_key) for a transfer that
  * is done or under way. Undefined for the states the caller handles like a new
- * request: waiting for approval, ready to sign, or blocked.
+ * request: waiting for approval, ready to sign, or blocked. "pending" is one of
+ * them: a transfer that was prepared and never sent can still be finished, and
+ * the server says so when it was sent.
  */
 export function replayedTransfer(
   flow: TransferFlow,
   status: unknown,
-  id: string,
   ref: TransferRef,
   details: Record<string, unknown> = {},
 ): ToolResult | undefined {
   switch (status) {
     case 'completed':
       return formatResult({ ...flow.alreadyDone(ref), ...details });
-    case 'pending':
-      return inProgressError(flow, id, ref);
     case 'failed':
       return listedAsFailed(
         flow,
@@ -194,6 +205,7 @@ export function replayedTransfer(
     case 'expired':
     case 'cancelled':
     case 'denied':
+    case 'reversed':
       return notSentError(
         new BotWalletError(
           `${flow.kind.toUpperCase()}_${String(status).toUpperCase()}`,
@@ -207,20 +219,30 @@ export function replayedTransfer(
   }
 }
 
+export interface CompleteOptions {
+  /** What the agent agreed to, when this call started the transfer. Otherwise the record on disk. */
+  agreed?: AgreedTransfer;
+  /** What the agent states it agreed to, for a transfer without a record. */
+  stated?: StatedTransfer;
+  /** This call created the transfer, so cancelling the call cancels it too. */
+  createdHere?: boolean;
+  /** Fields added to the success result. */
+  extra?: Record<string, unknown>;
+}
+
 /**
  * Confirm, check, sign and submit one payment or withdrawal. `ref` holds the
- * ids added to every result so the agent can find the transfer again;
- * `extra` adds fields to the success result.
+ * ids added to every result so the agent can find the transfer again.
  */
 export async function completeTransfer(
   ctx: ToolContext,
   flow: TransferFlow,
   id: string,
   ref: TransferRef,
-  extra: Record<string, unknown> = {},
+  options: CompleteOptions = {},
 ): Promise<ToolResult> {
   try {
-    return await withSigningLock(id, () => confirmAndSign(ctx, flow, id, ref, extra));
+    return await withSigningLock(id, () => confirmAndSign(ctx, flow, id, ref, options));
   } catch (e) {
     if (e instanceof SigningInProgressError) {
       return alreadySigningError(
@@ -239,7 +261,7 @@ async function confirmAndSign(
   flow: TransferFlow,
   id: string,
   ref: TransferRef,
-  extra: Record<string, unknown>,
+  { agreed, stated = {}, createdHere = false, extra = {} }: CompleteOptions,
 ): Promise<ToolResult> {
   const walletName = ctx.config.walletName;
   if (!ctx.config.hasSeed || !walletName) {
@@ -261,14 +283,37 @@ async function confirmAndSign(
       `Then call ${flow.confirmTool} again with this transaction_id; do not call ${flow.startTool} again for it.`);
   }
 
+  // What the agent agreed to, known before the server is asked to prepare anything
+  let agreement: Agreement;
+  try {
+    agreement = agreed
+      ? Agreement.find(flow.kind, agreed, stated, walletAddress)
+      : Agreement.load(flow.kind, id, stated, walletAddress);
+  } catch (e) {
+    return agreementError(e, ref, {
+      confirmTool: flow.confirmTool,
+      args: 'expect_to and expect_amount',
+      otherwise: `cancel it with botwallet_cancel_payment and call ${flow.startTool} again`,
+      check: `${flow.checkTool} shows whether it was sent already`,
+    });
+  }
+
   // 1. The server builds the transaction. Nothing is signed yet.
   let confirm: Record<string, unknown>;
   try {
+    stopIfCancelled(ctx.signal);
     confirm = await flow.confirm(ctx.sdk, id);
   } catch (e) {
-    if (isAlreadyCompleted(e)) return formatResult(flow.alreadyDone(ref));
+    if (e instanceof SigningCancelledError) return cancelledError(ctx, flow.noun, id, ref, createdHere, flow.confirmTool);
+    if (isAlreadyCompleted(e)) {
+      await agreement.forget();
+      return formatResult(flow.alreadyDone(ref));
+    }
     // Sent earlier and not confirmed yet
-    if (isSentUnconfirmed(e)) return sentUnconfirmed(flow, id, ref, e);
+    if (isSentUnconfirmed(e)) {
+      await agreement.forget();
+      return sentUnconfirmed(flow, id, ref, e);
+    }
     if (isPendingStatusError(e)) return inProgressError(flow, id, ref);
     if (isListedAsFailed(e)) {
       return listedAsFailed(flow, e, ref, `To make it again, call ${flow.startTool}; that starts a new ${flow.noun}.`);
@@ -294,16 +339,21 @@ async function confirmAndSign(
   try {
     const check: SigningCheck = {
       walletAddress,
-      transfer: expectedTransfer(flow.kind, confirm, agreedTransferFor(id)),
+      transfer: agreement.intent(confirm),
+      signal: ctx.signal,
     };
     const result = await frostSignAndSubmit(ctx.sdk, mnemonic, id, message, check);
-    forgetAgreedTransfer(id);
-    return formatResult(flow.done(result, ref, extra));
+    await agreement.forget();
+    return formatResult(withUntrustedName(flow.done(result, ref, extra)));
   } catch (e) {
+    if (e instanceof SigningCancelledError) return cancelledError(ctx, flow.noun, id, ref, createdHere, flow.confirmTool);
     // Sent, by this round or one before it: not confirmed yet, or confirmed
-    if (isSentUnconfirmed(e)) return sentUnconfirmed(flow, id, ref, e);
+    if (isSentUnconfirmed(e)) {
+      await agreement.forget();
+      return sentUnconfirmed(flow, id, ref, e);
+    }
     if (isAlreadyCompleted(e)) {
-      forgetAgreedTransfer(id);
+      await agreement.forget();
       return formatResult(flow.alreadyDone(ref));
     }
     if (e instanceof SubmitOutcomeUnknownError && e.markedFailed) {
@@ -326,15 +376,15 @@ async function confirmAndSign(
         { check_tool: flow.checkTool, check_args: flow.checkArgs(id) },
       );
     }
-    if (e instanceof TransactionCheckError) return signingRefusedError(e, ref, flow.noun);
+    if (e instanceof TransactionCheckError) return signingRefusedError(e, ref, flow.noun, agreement.record === undefined);
     // Solana turned the transaction down before taking it: the server marked it failed and says what to do
     if (hasCode(e, 'TRANSACTION_FAILED')) return notSentError(e, ref);
     // Turned away before anything was signed: frozen meanwhile, or the owner's own transfer
     if (isFrozenWallet(e)) return frozenWalletError(flow, e, ref);
     if (isOwnerSigning(e)) return ownerSigningError(flow, id, e, ref);
-    // Nothing reached Solana, but the server now lists the transfer as pending
+    // Nothing reached Solana. The server lists the transfer as pending and prepares it again when asked
     return notSentError(e, ref,
-      `Nothing was sent. Botwallet now lists this ${flow.noun} as pending, and it can't be finished or cancelled ` +
-      `from here. Tell your owner before you try this ${flow.noun} again.`);
+      `Nothing was sent. This ${flow.noun} can still be finished: call ${flow.confirmTool} with this transaction_id. ` +
+      `Or cancel it with botwallet_cancel_payment. Do not call ${flow.startTool} again for it while it is open.`);
   }
 }

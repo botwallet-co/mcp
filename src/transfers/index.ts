@@ -11,22 +11,33 @@ export {
 } from './complete-transfer.js';
 
 export {
-  rememberAgreedTransfer,
-  agreedTransferFor,
-  forgetAgreedTransfer,
-  type AgreedTransfer,
-} from './agreed-transfers.js';
+  Agreement,
+  agreementFromReply,
+  earlierAgreement,
+  forgetAgreement,
+  formatUsdc,
+  rememberAgreement,
+  wholeCents,
+  type AskedTransfer,
+  type StatedTransfer,
+} from './agreement.js';
 
-export { expectedTransfer, localWalletAddress } from './signing-check.js';
+export { cancelledError, orEarlierResult } from './cancelled.js';
+
+export { localWalletAddress } from './wallet-address.js';
 
 export { withSigningLock, SigningInProgressError } from './signing-lock.js';
 
 export {
+  agreementError,
+  keyConflictError,
+  requestMismatchError,
   outcomeUnknownError,
   alreadySigningError,
   notSentError,
   signingRefusedError,
   unreadableConfigError,
   guardRailBlockedError,
+  transferError,
   type TransferRef,
 } from './results.js';

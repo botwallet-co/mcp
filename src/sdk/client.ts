@@ -14,6 +14,7 @@ import {
   NetworkError,
   TimeoutError,
 } from './errors.js';
+import { paylinkIdOrCode } from './paylink-code.js';
 import { USER_AGENT } from '../utils/user-agent.js';
 
 import type {
@@ -46,6 +47,7 @@ import type {
   CreatePaymentRequestResponse,
   GetPaymentRequestParams,
   GetPaymentRequestResponse,
+  PublicPaylink,
   ListPaymentRequestsParams,
   ListPaymentRequestsResponse,
   CancelPaymentRequestParams,
@@ -111,6 +113,11 @@ import type {
 // reads it.
 const DEFAULT_BASE_URL = 'https://api.botwallet.co/v1';
 const DEFAULT_TIMEOUT = 30000;
+
+/** The owner made a new API key for this wallet in the dashboard, so the one stored here stopped working. */
+const API_KEY_REPLACED_ADVICE = 'Do not create a new wallet. Ask your owner for the new API key (they see it once, in the ' +
+  'Botwallet dashboard on this agent\'s page) and store it with botwallet_wallet_set_api_key. If BOTWALLET_API_KEY is set ' +
+  'for this MCP server, your owner has to change it there instead.';
 
 /**
  * The next step for codes newer servers send, for a reply without a
@@ -188,10 +195,11 @@ export class BotWallet {
         // Same advice as the CLI's requireAPIKey: pick an existing wallet first
         throw new UnauthorizedError(
           'No API key is set, so this MCP server can\'t tell which Botwallet to use.',
-          'If you already have a Botwallet, do not register a new one: pick it with botwallet_wallet_use ' +
-          '(botwallet_wallet_list shows the wallets on this machine), or ask your human to set BOTWALLET_API_KEY ' +
-          'in this MCP server\'s settings or to restore ~/.botwallet from the machine that has the wallet. ' +
-          'Call botwallet_register only if your human wants a brand-new wallet.'
+          'First find out whether you already have a wallet; a new one would not have its money. Pick it with ' +
+          'botwallet_wallet_use (botwallet_wallet_list shows the wallets on this machine), or export it on the machine ' +
+          'that has it and import it here with botwallet_wallet_import. If its files are gone, do not register again: with ' +
+          'both sets of 12 backup words your human can get the money back at https://recovery.botwallet.co. ' +
+          'Call botwallet_register only if you never had a wallet, or your human wants another one.'
         );
       }
       headers['Authorization'] = `Bearer ${this.apiKey}`;
@@ -201,27 +209,29 @@ export class BotWallet {
       headers['X-Idempotency-Key'] = idempotencyKey;
     }
 
-    // Build body
-    const body = JSON.stringify({ action, ...data });
+    return this.send<T>('/bot', { method: 'POST', headers, body: JSON.stringify({ action, ...data }) });
+  }
 
+  /** One read from the API's public endpoint, which takes no API key and is not told who asks. */
+  private async readPublic<T>(action: string, params: Record<string, string>): Promise<T> {
+    const query = new URLSearchParams({ action, ...params });
+    return this.send<T>(`/public?${query}`, { headers: { 'User-Agent': USER_AGENT } });
+  }
+
+  private async send<T>(path: string, init: RequestInit): Promise<T> {
     // The timeout covers reading the reply as well as waiting for it, as
     // http.Client.Timeout does in the CLI
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const response = await fetch(`${this.baseUrl}/bot`, {
-        method: 'POST',
-        headers,
-        body,
-        signal: controller.signal,
-      });
+      const response = await fetch(`${this.baseUrl}${path}`, { ...init, signal: controller.signal });
 
       const json = await response.json() as Record<string, unknown> | null;
 
       // V3 response format: { success: true/false, data: {...}, error: { code, message, how_to_fix } }
       // Matches Go CLI's Call() in packages/cli-go/api/client.go, which refuses
-      // any other reply. Every bot action answers this way, so anything else
+      // any other reply. Every action answers this way, so anything else
       // came from a gateway or proxy on the way (a 502, for example), and it
       // isn't known whether the action was carried out.
       if (typeof json?.success !== 'boolean') {
@@ -271,6 +281,10 @@ export class BotWallet {
       case 'UNAUTHORIZED':
         return new UnauthorizedError(message);
 
+      case 'API_KEY_REPLACED':
+        // The server's advice names config.json; here a tool does it
+        return new BotWalletError(error, message, API_KEY_REPLACED_ADVICE, details);
+
       case 'INSUFFICIENT_FUNDS':
         // Payments report `balance` / `required`; withdrawals report
         // `balance_usdc` / `required_usdc`. Accept either shape.
@@ -316,6 +330,13 @@ export class BotWallet {
    */
   getApiKey(): string | undefined {
     return this.apiKey || undefined;
+  }
+
+  /**
+   * A client for the same API with another key. This one keeps its own.
+   */
+  withApiKey(apiKey: string): BotWallet {
+    return new BotWallet({ apiKey, baseUrl: this.baseUrl, timeout: this.timeout });
   }
 
   /**
@@ -385,7 +406,7 @@ export class BotWallet {
 
   /**
    * Complete FROST DKG (no auth required)
-   * @param params - Session ID, bot's public share (A1), and group key (A)
+   * @param params - Session ID, bot's public share (A1), group key (A) and the proof of the bot's key share
    * @returns Wallet details including API key
    */
   async dkgComplete(params: DkgCompleteParams): Promise<DkgCompleteResponse> {
@@ -415,7 +436,7 @@ export class BotWallet {
   }
 
   /**
-   * Make a payment to a merchant or bot
+   * Make a payment to another agent or a Solana address
    * @param params - Payment parameters
    * @param idempotencyKey - Optional key to prevent duplicate payments
    * @returns Payment result (success or approval needed)
@@ -468,6 +489,15 @@ export class BotWallet {
    */
   async getPaymentRequest(params: GetPaymentRequestParams): Promise<GetPaymentRequestResponse> {
     return this.request<GetPaymentRequestResponse>('get_payment_request', params);
+  }
+
+  /**
+   * What a payment link asks for, as anyone who opens it sees it: also a link
+   * another wallet created. getPaymentRequest shows only this wallet's own.
+   * @param link - The link's URL, short code or request ID
+   */
+  async viewPaylink(link: string): Promise<PublicPaylink> {
+    return this.readPublic<PublicPaylink>('pay', { request_id: paylinkIdOrCode(link) });
   }
 
   /**
@@ -640,9 +670,10 @@ export class BotWallet {
   /**
    * Prepare an x402 payment intent
    * @param params - URL, payment details, network, method
+   * @param idempotencyKey - Unique key, so asking again after no answer doesn't prepare it twice
    */
-  async x402Prepare(params: X402PrepareParams): Promise<X402PrepareResponse> {
-    return this.request<X402PrepareResponse>('x402_prepare', params);
+  async x402Prepare(params: X402PrepareParams, idempotencyKey?: string): Promise<X402PrepareResponse> {
+    return this.request<X402PrepareResponse>('x402_prepare', params, { idempotencyKey });
   }
 
   /**
@@ -674,6 +705,15 @@ export class BotWallet {
   // ---------------------------------------------------------------------------
   // WALLET TRANSFER
   // ---------------------------------------------------------------------------
+
+  /**
+   * Tell the server that this agent showed its 12 words (Key 1), so the
+   * owner's Backup page says so. Carries no words or key material. Servers
+   * before December 2026 answer with an error.
+   */
+  async key1Shown(): Promise<void> {
+    await this.request('key1_shown');
+  }
 
   /**
    * Request a wallet export encryption key from the server

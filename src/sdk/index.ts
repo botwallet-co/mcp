@@ -24,10 +24,15 @@ export {
   isListedAsFailed,
 } from './error-codes.js';
 
+export { paylinkIdOrCode } from './paylink-code.js';
+
 export type {
   DkgCompleteParams,
   DkgCompleteResponse,
   InfoResponse,
+  PublicPaylink,
   X402ConfirmResponse,
+  X402PrepareParams,
+  X402PrepareResponse,
   X402SettleParams,
 } from './types.js';

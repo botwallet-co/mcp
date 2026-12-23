@@ -7,13 +7,13 @@ import { historyTools } from '../../../src/tools/history.js';
 import { connectClient, localWallet, parseResult, toolContext } from '../../helpers/harness.js';
 
 // The types botwallet_events offers: VALID_EVENT_TYPES in
-// supabase/functions/bot/handlers/events.ts without guardrails_updated, which
-// nothing records, and without the four types recorded since that the tool
+// supabase/functions/bot/handlers/events.ts without the four types the tool
 // doesn't offer yet (see EVENT_TYPES in src/tools/history.ts)
 const SERVER_EVENT_TYPES = [
   'approval_required', 'approval_resolved', 'fund_requested', 'fund_request_funded', 'fund_request_dismissed',
   'deposit_received', 'payment_completed', 'paylink_received', 'wallet_pledged', 'wallet_claimed',
   'low_balance', 'x402_payment_completed', 'x402_payment_failed', 'withdrawal_completed',
+  'guardrails_updated', 'security_alert',
 ];
 
 let client: Client;

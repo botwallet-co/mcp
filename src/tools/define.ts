@@ -4,11 +4,12 @@
 // needs a catch of its own. apiTool is for tools that only pass their
 // arguments to one API call.
 
-import type { z } from 'zod';
+import type { z } from 'zod/v3';
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import type { BotWallet } from '../sdk/index.js';
 import type { ToolContext, ToolDefinition, ToolResult } from '../types.js';
 import { formatResult, formatToolError } from '../utils/tool-result.js';
+import { untrusted } from '../utils/untrusted.js';
 
 /** What ToolDefinition (types.ts) describes, with the schema's own type. */
 interface ToolSpec<T extends z.AnyZodObject> {
@@ -34,13 +35,19 @@ export function defineTool<T extends z.AnyZodObject>(
   };
 }
 
-/** A tool that makes one API call and returns its answer as it came. */
+/**
+ * A tool that makes one API call and returns its answer as it came.
+ * `othersText` names the fields of the answer that other people wrote.
+ */
 export function apiTool<T extends z.AnyZodObject>(
-  spec: ToolSpec<T> & { call(sdk: BotWallet, args: z.infer<T>): Promise<object> },
+  spec: ToolSpec<T> & { call(sdk: BotWallet, args: z.infer<T>): Promise<object>; othersText?: string[] },
 ): ToolDefinition {
-  const { call, ...definition } = spec;
+  const { call, othersText, ...definition } = spec;
   return defineTool({
     ...definition,
-    run: async (args, ctx) => formatResult(await call(ctx.sdk, args)),
+    run: async (args, ctx) => formatResult({
+      ...await call(ctx.sdk, args),
+      ...(othersText ? untrusted(othersText) : {}),
+    }),
   });
 }

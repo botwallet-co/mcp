@@ -29,9 +29,7 @@
 //      its source a USDC account, and the fee shares that source. The source
 //      itself is not pinned: servers before Oct 2026 paid from the first USDC
 //      account Solana listed for the wallet.
-// transferExpectation turns what the agent agreed to (ExpectedTransfer, from
-// transfers/signing-check.ts) into the range and fee cap checked here: the x402
-// rounding allowances, as in the CLI, and a fee ceiling.
+// What the agent agreed to is worked out in transfers/agreement.ts.
 
 import {
   parseLegacyMessage, associatedTokenAddress, bytesEqual, decodeAddress, readU64LE, usdcMintFor,
@@ -56,28 +54,16 @@ function mismatch(reason: string): never {
   throw new TransactionCheckError(reason);
 }
 
-export type TransferKind = 'payment' | 'withdrawal' | 'x402';
-
 /** What the agent agreed to send. Amounts are in USDC base units (6 decimals). */
 export interface ExpectedTransfer {
-  kind: TransferKind;
-  /** Network the server says it runs on ('mainnet-beta' or 'devnet'); picks the pinned USDC mint. */
+  /** Network the transaction is for ('mainnet-beta' or 'devnet'); picks the pinned USDC mint. */
   network: string;
-  /** What the recipient gets. */
-  amount: bigint;
-  /**
-   * When true, `amount` is the exact amount rounded up to a whole cent (x402
-   * prices as the server reports them), so the payment may be up to 0.009999
-   * USDC less.
-   */
-  amountRoundedUpToCent?: boolean;
   /** The recipient's wallet address. */
   recipient: string;
-  /**
-   * The fee the agent was quoted. The fee transfer may not be more than this
-   * (for x402, this plus X402_FEE_ROUNDING) or the ceiling. No quote, no fee.
-   */
-  quotedFee?: bigint;
+  /** Exactly what the recipient gets. */
+  amount: bigint;
+  /** The largest fee transfer. */
+  maxFee: bigint;
 }
 
 /** What checkTransferMessage holds a message to. Amounts are in USDC base units. */
@@ -93,55 +79,6 @@ export interface TransferExpectation {
   maxFee: bigint;
 }
 
-// Botwallet's published fees (the ones tools/descriptions.ts tells the agent)
-// are 1% (at least $0.01) on payments and paid API calls and 3% on
-// withdrawals, plus $0.25 when the recipient's USDC account has to be set up.
-// The ceiling is well above that, so a fee change on the server doesn't stop
-// payments, but a server can't take much more than it quoted.
-const FEE_CEILING_BPS: Record<TransferKind, bigint> = { payment: 500n, x402: 500n, withdrawal: 1000n };
-const FEE_ALLOWANCE = 500_000n; // $0.50: room for the minimum fee and account setup
-
-// Paid API prices are reported in whole cents, rounded up from the API's price
-// in base units, which is what the merchant gets.
-const X402_PRICE_ROUNDING = 9_999n;
-
-// Paid API fees are quoted in whole cents. Servers before Oct 2026 built the fee
-// transfer from the API's exact price in base units (rounded up), up to half a
-// cent more than the quote: $1.49 at 1% is quoted as $0.01, and the transfer was
-// $0.0149. Key 1 allows one cent over the quote, as the CLI does.
-const X402_FEE_ROUNDING = 10_000n;
-
-/** The largest fee Key 1 signs for, whatever the server quotes. */
-export function feeCeiling(kind: TransferKind, amount: bigint): bigint {
-  return (amount * FEE_CEILING_BPS[kind] + 9_999n) / 10_000n + FEE_ALLOWANCE;
-}
-
-/**
- * A USD amount as the API takes or reports it (rounded to cents, like the
- * server's dollarsToCents) in USDC base units. Null for anything that isn't a
- * positive amount.
- */
-export function usdToBaseUnits(usd: unknown): bigint | null {
-  if (typeof usd !== 'number' || !Number.isFinite(usd) || usd < 0) return null;
-  return BigInt(Math.round(usd * 100)) * 10_000n;
-}
-
-/** The range and fee cap `expected` allows, as the CLI works them out for the same figures. */
-export function transferExpectation(expected: ExpectedTransfer): TransferExpectation {
-  const maxAmount = expected.amount;
-  let minAmount = maxAmount;
-  if (expected.amountRoundedUpToCent) {
-    minAmount = maxAmount >= X402_PRICE_ROUNDING ? maxAmount - X402_PRICE_ROUNDING : 0n;
-  }
-  let maxFee = 0n;
-  if (expected.quotedFee !== undefined) {
-    const quoted = expected.quotedFee + (expected.kind === 'x402' ? X402_FEE_ROUNDING : 0n);
-    const ceiling = feeCeiling(expected.kind, maxAmount);
-    maxFee = quoted < ceiling ? quoted : ceiling;
-  }
-  return { network: expected.network, recipient: expected.recipient, minAmount, maxAmount, maxFee };
-}
-
 interface Transfer {
   source: Uint8Array;
   destination: Uint8Array;
@@ -153,7 +90,8 @@ interface Transfer {
  * `wallet`. `wallet` is the group key the signature is made for.
  */
 export function verifyTransferMessage(message: Uint8Array, wallet: Uint8Array, expected: ExpectedTransfer): void {
-  checkTransferMessage(message, wallet, transferExpectation(expected));
+  const { network, recipient, amount, maxFee } = expected;
+  checkTransferMessage(message, wallet, { network, recipient, minAmount: amount, maxAmount: amount, maxFee });
 }
 
 /**

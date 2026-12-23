@@ -6,20 +6,21 @@ import { describe, it, expect } from 'vitest';
 import {
   frostSignAndSubmit,
   frostSignForX402,
+  SigningCancelledError,
   SubmitOutcomeUnknownError,
   type SigningCheck,
 } from '../../../src/frost/index.js';
 import { TransactionCheckError } from '../../../src/solana/index.js';
 import { BotWalletError, NetworkError, TimeoutError, type BotWallet } from '../../../src/sdk/index.js';
 import { FakeSigner } from '../../helpers/fake-signer.js';
-import { TEST_MNEMONIC } from '../../helpers/harness.js';
+import { OTHER_MNEMONIC, TEST_MNEMONIC } from '../../helpers/harness.js';
 import { buildServerTransfer, testAddress } from '../../helpers/solana-messages.js';
 
 const RECIPIENT = testAddress('recipient');
 const TX = 'tx-1';
 
-function setup(messageOverrides: { amount?: bigint; toWallet?: string; wallet?: string } = {}) {
-  const signer = new FakeSigner(TEST_MNEMONIC);
+function setup(messageOverrides: { amount?: bigint; toWallet?: string; wallet?: string } = {}, mnemonic = TEST_MNEMONIC) {
+  const signer = new FakeSigner(mnemonic);
   const message = buildServerTransfer({
     feePayer: testAddress('fee-payer'),
     wallet: messageOverrides.wallet ?? signer.walletAddress,
@@ -32,7 +33,7 @@ function setup(messageOverrides: { amount?: bigint; toWallet?: string; wallet?: 
   const sdk = signer.sdkMethods();
   const check: SigningCheck = {
     walletAddress: signer.walletAddress,
-    transfer: { kind: 'payment', network: 'mainnet-beta', amount: 5_000_000n, recipient: RECIPIENT, quotedFee: 50_000n },
+    transfer: { network: 'mainnet-beta', amount: 5_000_000n, recipient: RECIPIENT, maxFee: 50_000n },
   };
   return { signer, sdk, messageB64, check, wallet: sdk as unknown as BotWallet };
 }
@@ -50,6 +51,73 @@ describe('frostSignAndSubmit', () => {
     const { signer, wallet, messageB64, check } = setup();
     await frostSignAndSubmit(wallet, TEST_MNEMONIC, TX, messageB64, { ...check, walletAddress: undefined });
     expect(signer.completed).toHaveLength(1);
+  });
+
+  it('a call cancelled before Key 1 signs signs nothing', async () => {
+    const { sdk, wallet, messageB64, check } = setup();
+    const call = new AbortController();
+    const init = sdk.frostSignInit.getMockImplementation()!;
+    sdk.frostSignInit.mockImplementationOnce(async (p) => {
+      const answer = await init(p);
+      call.abort(); // while the server answers round 1
+      return answer;
+    });
+    await expect(frostSignAndSubmit(wallet, TEST_MNEMONIC, TX, messageB64, { ...check, signal: call.signal }))
+      .rejects.toBeInstanceOf(SigningCancelledError);
+    expect(sdk.frostSignComplete).not.toHaveBeenCalled();
+    // Cancelled while it waits for its turn: the server isn't even asked
+    await expect(frostSignForX402(wallet, TEST_MNEMONIC, TX, messageB64, { ...check, signal: call.signal }))
+      .rejects.toBeInstanceOf(SigningCancelledError);
+    expect(sdk.frostSignInit).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs the rounds of one wallet one at a time, also after one that failed', async () => {
+    const { signer, sdk, wallet, messageB64, check } = setup();
+    let open = 0;
+    let mostOpen = 0;
+    sdk.frostSignInit.mockImplementation(async (p) => {
+      mostOpen = Math.max(mostOpen, ++open);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      open--;
+      if (sdk.frostSignInit.mock.calls.length === 1) throw new NetworkError('socket hang up');
+      return signer.frostSignInit(p);
+    });
+
+    const results = await Promise.allSettled(
+      [1, 2, 3, 4].map(() => frostSignAndSubmit(wallet, TEST_MNEMONIC, TX, messageB64, check)));
+
+    expect(results.map(r => r.status)).toEqual(['rejected', 'fulfilled', 'fulfilled', 'fulfilled']);
+    expect(mostOpen).toBe(1);
+    expect(signer.completed).toHaveLength(3);
+  });
+
+  it('does not hold up another wallet, nor the next round while Solana confirms', async () => {
+    const first = setup();
+    first.sdk.frostSignComplete.mockImplementationOnce(() => new Promise(() => {}));
+    void frostSignAndSubmit(first.wallet, TEST_MNEMONIC, TX, first.messageB64, first.check);
+    // The same wallet again: the first round has its partial signature, so this one goes ahead
+    await frostSignAndSubmit(first.wallet, TEST_MNEMONIC, TX, first.messageB64, first.check);
+    expect(first.signer.completed).toHaveLength(1);
+
+    let giveUp = (_: Error) => {};
+    first.sdk.frostSignInit.mockImplementationOnce(() => new Promise((_, reject) => { giveUp = reject; }));
+    const waiting = frostSignAndSubmit(first.wallet, TEST_MNEMONIC, TX, first.messageB64, first.check);
+    const other = setup({}, OTHER_MNEMONIC);
+    await frostSignAndSubmit(other.wallet, OTHER_MNEMONIC, TX, other.messageB64, other.check);
+    expect(other.signer.completed).toHaveLength(1);
+    giveUp(new NetworkError('timed out'));
+    await expect(waiting).rejects.toThrow();
+  });
+
+  it('refuses a server nonce commitment of small order', async () => {
+    const { signer, sdk, wallet, messageB64, check } = setup();
+    const identity = new Uint8Array(32);
+    identity[0] = 1;
+    sdk.frostSignInit.mockImplementationOnce(async (p) => ({
+      ...signer.frostSignInit(p), server_nonce_commitment: Buffer.from(identity).toString('base64'),
+    }));
+    await expect(frostSignAndSubmit(wallet, TEST_MNEMONIC, TX, messageB64, check)).rejects.toThrow(/small order/);
+    expect(sdk.frostSignComplete).not.toHaveBeenCalled();
   });
 
   it('refuses a group key that is not this wallet', async () => {
@@ -169,14 +237,14 @@ describe('frostSignAndSubmit', () => {
 describe('frostSignForX402', () => {
   it('runs the same checks before signing', async () => {
     const { sdk, wallet, messageB64, check } = setup({ amount: 6_000_000n });
-    await expect(frostSignForX402(wallet, TEST_MNEMONIC, TX, messageB64, { ...check, transfer: { ...check.transfer, kind: 'x402' } }))
+    await expect(frostSignForX402(wallet, TEST_MNEMONIC, TX, messageB64, check))
       .rejects.toBeInstanceOf(TransactionCheckError);
     expect(sdk.x402SignComplete).not.toHaveBeenCalled();
   });
 
   it('signs the agreed API payment', async () => {
     const { signer, wallet, messageB64, check } = setup();
-    const result = await frostSignForX402(wallet, TEST_MNEMONIC, TX, messageB64, { ...check, transfer: { ...check.transfer, kind: 'x402' } });
+    const result = await frostSignForX402(wallet, TEST_MNEMONIC, TX, messageB64, check);
     expect(result.signed_transaction).toBeTruthy();
     expect(signer.completed).toHaveLength(1);
   });

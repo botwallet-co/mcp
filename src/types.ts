@@ -1,16 +1,17 @@
-import type { z } from 'zod';
+import type { z } from 'zod/v3';
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import type { BotWallet } from './sdk/index.js';
 
 export interface ConfigContext {
   walletName?: string;
   hasSeed: boolean;
-  hasConfig: boolean;
 }
 
 export interface ToolContext {
   sdk: BotWallet;
   config: ConfigContext;
+  /** Aborted when the MCP client cancels this tool call (or gives up waiting). */
+  signal?: AbortSignal;
 }
 
 export interface ToolDefinition {

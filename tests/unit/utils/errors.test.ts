@@ -28,7 +28,7 @@ describe('noSeedError', () => {
     expect(out.message).toContain('no local key share');
     expect(tools(out).at(-1)).toBe('botwallet_register');
     expect(out.options.at(-1).description).toContain('brand-new');
-    expect(out.how_to_fix).toContain('If you already have a Botwallet, do not register a new one');
+    expect(out.how_to_fix).toContain('First find out whether you already have a wallet');
   });
 });
 

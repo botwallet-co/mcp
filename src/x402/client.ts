@@ -2,108 +2,52 @@
 // carries the signed payment.
 //
 // Ported from the CLI (packages/cli-go/x402/client.go), which is the
-// reference. The MCP checks addresses a little more strictly than the CLI
-// (DNS answers and every redirect too), because a prompt-injected agent can
-// ask it to probe any URL.
+// reference. Where a request may go is decided in addresses.ts.
 
-import { BlockList, isIP } from 'node:net';
-import { lookup } from 'node:dns/promises';
+import { bareHost, checkHost, validateUrl, X402RequestError } from './addresses.js';
+import { sendRequest, type ApiResponse } from './request.js';
 import { USER_AGENT } from '../utils/user-agent.js';
 
 /** Largest API response read (as the CLI). */
 const MAX_RESPONSE_BODY = 10 * 1024 * 1024;
-/** Time allowed for one request, including reading its body (as the CLI). */
-const REQUEST_TIMEOUT_MS = 30_000;
+/** Time allowed for a probe, including reading its body (as the CLI). */
+const PROBE_TIMEOUT_MS = 30_000;
+/** Bounds for a paid request: the API holds the payment, so giving up early loses what was paid for. */
+const PAID_TIMEOUT_MIN_MS = 30_000;
+const PAID_TIMEOUT_MAX_MS = 180_000;
+/** For the way there and back, on top of the time the API says it needs. */
+const PAID_TIMEOUT_MARGIN_MS = 10_000;
 const MAX_REDIRECTS = 5;
 
-/** Botwallet will not send this request (its URL or headers). Nothing was sent. */
-export class X402RequestError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'X402RequestError';
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Address checks
-// ---------------------------------------------------------------------------
-
-// Addresses that are not on the public internet: this machine, private
-// networks, link-local (cloud metadata at 169.254.169.254), carrier-grade NAT,
-// multicast and reserved ranges. BlockList checks IPv4-mapped IPv6
-// (::ffff:a.b.c.d) against the IPv4 rules itself.
-const blocked = new BlockList();
-for (const [net, prefix] of [
-  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
-  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.168.0.0', 16],
-  ['224.0.0.0', 4], ['240.0.0.0', 4],
-] as const) {
-  blocked.addSubnet(net, prefix, 'ipv4');
-}
-for (const [net, prefix] of [
-  // ::, ::1 and the old IPv4-compatible form ::a.b.c.d
-  ['::', 96], ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8],
-] as const) {
-  blocked.addSubnet(net, prefix, 'ipv6');
-}
-
-/** True for an IP address that isn't on the public internet. */
-function isBlockedAddress(address: string): boolean {
-  const family = isIP(address);
-  if (family === 4) return blocked.check(address, 'ipv4');
-  if (family === 6) return blocked.check(address, 'ipv6');
-  return false;
-}
-
-/** The host as an address or DNS name: no IPv6 brackets, no trailing dot, lower case. */
-function bareHost(url: URL): string {
-  return url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
-}
-
 /**
- * Check a URL without any network access: http(s) only, and no local or
- * private host given by name or as an IP address. Throws X402RequestError.
+ * `typed` without spaces, tabs and line breaks around it, and with every byte
+ * outside printable ASCII (0x21 to 0x7e of its UTF-8 text) percent-encoded in
+ * its path, query and fragment: a space becomes %20 and "ü" becomes %C3%BC. The
+ * Botwallet API takes URLs in this form only. The scheme and the host stay as
+ * typed, and so does everything else that is printable ASCII, %XX sequences
+ * included. The same as the CLI's EncodeURL: the two find each other's
+ * payments by the URL.
  */
-export function validateUrl(url: string): URL {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    throw new X402RequestError(`Invalid URL: ${url}`);
+export function encodeUrl(typed: string): string {
+  // Not trim(): it removes more characters than the CLI does. Two loops, so a long
+  // run of spaces costs no more than reading it.
+  let from = 0;
+  let to = typed.length;
+  while (from < to && ' \t\r\n'.includes(typed[from])) from++;
+  while (to > from && ' \t\r\n'.includes(typed[to - 1])) to--;
+  const url = typed.slice(from, to);
+  const scheme = url.indexOf('://');
+  if (scheme < 0) return url;
+  const hostLength = url.slice(scheme + 3).search(/[/?#]/);
+  if (hostLength < 0) return url;
+  const start = scheme + 3 + hostLength;
+  let encoded = url.slice(0, start);
+  for (const byte of new TextEncoder().encode(url.slice(start))) {
+    encoded += byte < 0x21 || byte > 0x7e
+      ? `%${byte.toString(16).toUpperCase().padStart(2, '0')}`
+      : String.fromCharCode(byte);
   }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new X402RequestError(`Only HTTP(S) URLs are supported, got ${parsed.protocol}`);
-  }
-
-  const host = bareHost(parsed);
-  if (!host || host === 'localhost' || host.endsWith('.localhost') || isBlockedAddress(host)) {
-    throw new X402RequestError(`Cannot make x402 requests to private or local network addresses (${host || 'no host'})`);
-  }
-  return parsed;
-}
-
-/**
- * validateUrl, then look the host name up and refuse it if any address it
- * points to is local or private (e.g. a name for the cloud metadata address).
- * A failed lookup throws a plain Error. Either way nothing was sent.
- */
-export async function checkUrl(url: string): Promise<URL> {
-  const parsed = validateUrl(url);
-  const host = bareHost(parsed);
-  if (isIP(host)) return parsed;
-
-  let addresses: { address: string }[];
-  try {
-    addresses = await lookup(host, { all: true, verbatim: true });
-  } catch (e) {
-    throw new Error(`Could not find ${host} (${(e as Error).message})`);
-  }
-  const local = addresses.find(a => isBlockedAddress(a.address));
-  if (local) {
-    throw new X402RequestError(`Cannot make x402 requests to private or local network addresses (${host} is ${local.address})`);
-  }
-  return parsed;
+  return encoded;
 }
 
 /**
@@ -111,9 +55,8 @@ export async function checkUrl(url: string): Promise<URL> {
  * (a subdomain is another host), as the CLI's CheckAnsweringHost. The payment
  * is prepared for the URL that answered, and the paid request sends the
  * caller's headers there. Those headers were meant for the host that was
- * probed, and the probe itself kept Authorization, Cookie and
- * Proxy-Authorization from every other origin, so a request for payment from
- * another host is not prepared. Another path, port or scheme on the same host
+ * probed, and the probe itself kept them from every other origin, so a request
+ * for payment from another host is not prepared. Another path, port or scheme on the same host
  * is still the API that was probed.
  * Throws X402RequestError.
  */
@@ -142,55 +85,71 @@ export function requireHttps(url: string): void {
 // Requests
 // ---------------------------------------------------------------------------
 
+// Set by the connection itself. A Host header of its own would reach another
+// site at the same address, and the others change where a request ends.
+const CONNECTION_HEADERS = new Set([
+  'connection', 'content-length', 'expect', 'host', 'keep-alive', 'proxy-connection', 'te', 'trailer',
+  'transfer-encoding', 'upgrade',
+]);
+
+/** Throws X402RequestError for a header that can't be sent. */
 function requestHeaders(headers: Record<string, string> | undefined, xPayment?: string): Headers {
-  const out = new Headers({ 'User-Agent': USER_AGENT });
-  for (const [name, value] of Object.entries(headers ?? {})) out.set(name, value);
+  const out = new Headers({ 'User-Agent': USER_AGENT, Accept: '*/*' });
+  for (const [name, value] of Object.entries(headers ?? {})) {
+    if (CONNECTION_HEADERS.has(name.toLowerCase())) {
+      throw new X402RequestError(`The ${name} header can't be set: the request sets it itself`);
+    }
+    try {
+      out.set(name, value);
+    } catch (e) {
+      throw new X402RequestError(`Invalid HTTP header: ${(e as Error).message}`);
+    }
+  }
   // Set last, so no caller header (in any letter case) can replace it
   if (xPayment !== undefined) out.set('X-Payment', xPayment);
   return out;
 }
 
-function withBody(init: RequestInit, method: string, body: string | undefined): RequestInit {
-  if (body && method !== 'GET' && method !== 'HEAD') init.body = body;
-  return init;
-}
-
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-// Headers fetch drops when a redirect goes to another site
-const CREDENTIAL_HEADERS = ['authorization', 'cookie', 'proxy-authorization'];
+// The headers that go along once a redirect left the probed site: they
+// describe the request. An API key can be in a header of any other name.
+const PORTABLE_HEADERS = new Set(['accept', 'accept-language', 'content-type', 'user-agent']);
 
 export interface ProbeResult {
-  response: Response;
+  response: ApiResponse;
   /** Where the response came from, after any redirects. */
   url: string;
   /** The method of the last request (a 303 turns it into GET). */
   method: string;
+  /** The body of the last request (a redirect can have dropped it). */
+  body?: string;
 }
 
 /**
  * Probe a URL to determine if it requires x402 payment, without paying.
  * Follows up to 5 redirects, checking every address again.
- * Returns the response directly - caller checks status.
+ * Returns the response directly - caller checks status. Aborting `cancelled` stops it.
  */
 export async function probeUrl(
   url: string,
   method: string = 'GET',
   headers?: Record<string, string>,
   body?: string,
+  cancelled?: AbortSignal,
 ): Promise<ProbeResult> {
-  const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const signal = timeoutOr(PROBE_TIMEOUT_MS, cancelled);
   const sent = requestHeaders(headers);
   let current = url;
   let currentMethod = method.toUpperCase();
-  let currentBody = body;
+  let currentBody = body || undefined; // sent with any method, GET included, as the CLI does
 
   for (let redirects = 0; ; redirects++) {
-    await checkUrl(current);
-    const response = await fetch(current, withBody(
-      { method: currentMethod, headers: sent, redirect: 'manual', signal }, currentMethod, currentBody));
+    validateUrl(current);
+    const response = await sendRequest(current,
+      { method: currentMethod, headers: sent, body: currentBody, signal });
 
     const location = REDIRECT_STATUSES.has(response.status) ? response.headers.get('location') : null;
-    if (!location) return { response, url: current, method: currentMethod };
+    if (!location) return { response, url: current, method: currentMethod, body: currentBody };
     if (redirects >= MAX_REDIRECTS) {
       throw new Error(`${url} redirected more than ${MAX_REDIRECTS} times`);
     }
@@ -202,38 +161,62 @@ export async function probeUrl(
     } catch {
       throw new Error(`${current} redirected to an invalid URL`);
     }
-    // Same rules as fetch: 303 (and 301/302 after a POST) continue as GET without a body
+    // Same rules as fetch: 303 (and 301/302 after a POST) continue as GET
+    // without a body. fetch has no GET with a body; the CLI drops it here too
     if ((response.status === 303 && currentMethod !== 'HEAD') ||
-        ((response.status === 301 || response.status === 302) && currentMethod === 'POST')) {
+        ((response.status === 301 || response.status === 302) && (currentMethod === 'POST' || currentMethod === 'GET'))) {
       currentMethod = 'GET';
       currentBody = undefined;
       sent.delete('content-type');
     }
     if (next.origin !== new URL(current).origin) {
-      for (const name of CREDENTIAL_HEADERS) sent.delete(name);
+      for (const name of [...sent.keys()]) {
+        if (!PORTABLE_HEADERS.has(name)) sent.delete(name);
+      }
     }
     current = next.toString();
   }
 }
 
-/**
- * Everything that can rule out a paid request before Key 1 signs it: the URL
- * (HTTPS, public address, DNS answers included) and the caller's headers.
- * Throws X402RequestError, or a plain Error when the host can't be looked up.
- */
-export async function checkPaidRequest(url: string, headers: Record<string, string>): Promise<void> {
-  requireHttps(url);
-  await checkUrl(url);
-  try {
-    requestHeaders(headers, '');
-  } catch (e) {
-    throw new X402RequestError(`Invalid HTTP header: ${(e as Error).message}`);
+/** A signal for `ms` from now, or sooner when `other` is aborted. */
+function timeoutOr(ms: number, other: AbortSignal | undefined): AbortSignal {
+  const timeout = AbortSignal.timeout(ms);
+  if (!other) return timeout;
+  // AbortSignal.any needs Node 20
+  const both = new AbortController();
+  for (const signal of [timeout, other]) {
+    if (signal.aborted) both.abort(signal.reason);
+    signal.addEventListener('abort', () => both.abort(signal.reason), { once: true, signal: both.signal });
   }
+  return both.signal;
 }
 
 /**
- * Fetch a URL with an x402 payment header. HTTPS only, and redirects are not
- * followed, so the signed payment goes to this URL and nowhere else.
+ * Everything that can rule out a paid request before Key 1 signs it: the URL
+ * (HTTPS, public address, DNS answers included), the method and the caller's
+ * headers. Throws X402RequestError, or a plain Error when the host can't be
+ * looked up.
+ */
+export async function checkPaidRequest(url: string, method: string, headers: Record<string, string>): Promise<void> {
+  requireHttps(url);
+  if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(method)) throw new X402RequestError(`Invalid HTTP method "${method}"`);
+  requestHeaders(headers, '');
+  await checkHost(bareHost(new URL(url)));
+}
+
+/**
+ * How long to wait for the answer to a paid request: what the API's offer
+ * says it needs (maxTimeoutSeconds), within bounds. When that isn't known (0
+ * says nothing either), the longest.
+ */
+export function paidTimeoutMs(maxTimeoutSeconds: number | undefined): number {
+  if (!maxTimeoutSeconds || !Number.isFinite(maxTimeoutSeconds)) return PAID_TIMEOUT_MAX_MS;
+  return Math.min(PAID_TIMEOUT_MAX_MS, Math.max(PAID_TIMEOUT_MIN_MS, maxTimeoutSeconds * 1000 + PAID_TIMEOUT_MARGIN_MS));
+}
+
+/**
+ * Send a request with an x402 payment header. HTTPS only, and redirects are
+ * not followed, so the signed payment goes to this URL and nowhere else.
  * X402RequestError means nothing was sent; any other error means the
  * payment may have reached the API.
  */
@@ -243,48 +226,48 @@ export async function fetchWithPayment(
   headers: Record<string, string>,
   body: string | undefined,
   xPayment: string,
-): Promise<Response> {
-  const upper = method.toUpperCase();
-  let init: RequestInit;
-  try {
-    requireHttps(url);
-    init = withBody({
-      method: upper,
-      headers: requestHeaders(headers, xPayment),
-      redirect: 'manual',
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    }, upper, body);
-  } catch (e) {
-    throw e instanceof X402RequestError ? e : new X402RequestError((e as Error).message);
-  }
-  return fetch(url, init);
+  timeoutMs: number = PAID_TIMEOUT_MAX_MS,
+): Promise<ApiResponse> {
+  requireHttps(url);
+  return sendRequest(url, {
+    method: method.toUpperCase(),
+    headers: requestHeaders(headers, xPayment),
+    body: body || undefined,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
 }
 
 /**
- * Read a response body as text, keeping at most `maxBytes` (the rest is
- * dropped and `truncated` is set).
+ * Read a response body, keeping at most `maxBytes` (the rest is dropped and
+ * `truncated` is set). When the connection breaks, `error` is set and the
+ * part that arrived is returned.
  */
-export async function readResponseBody(
-  response: Response,
+export async function readResponseBytes(
+  response: Pick<Response, 'body'>,
   maxBytes: number = MAX_RESPONSE_BODY,
-): Promise<{ text: string; truncated: boolean }> {
-  if (!response.body) return { text: '', truncated: false };
+): Promise<{ bytes: Uint8Array; truncated: boolean; error?: Error }> {
+  if (!response.body) return { bytes: new Uint8Array(0), truncated: false };
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
   let truncated = false;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (size + value.byteLength > maxBytes) {
-      chunks.push(value.subarray(0, maxBytes - size));
-      size = maxBytes;
-      truncated = true;
-      await reader.cancel().catch(() => undefined);
-      break;
+  let error: Error | undefined;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (size + value.byteLength > maxBytes) {
+        chunks.push(value.subarray(0, maxBytes - size));
+        size = maxBytes;
+        truncated = true;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      chunks.push(value);
+      size += value.byteLength;
     }
-    chunks.push(value);
-    size += value.byteLength;
+  } catch (e) {
+    error = e instanceof Error ? e : new Error(String(e));
   }
   const bytes = new Uint8Array(size);
   let offset = 0;
@@ -292,15 +275,5 @@ export async function readResponseBody(
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return { text: new TextDecoder().decode(bytes), truncated };
-}
-
-/** The body pretty-printed when the API says it is JSON and it parses, else as it came. */
-export function displayBody(contentType: string | null, text: string): string {
-  if (!(contentType ?? '').toLowerCase().includes('json')) return text;
-  try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return text;
-  }
+  return { bytes, truncated, ...(error ? { error } : {}) };
 }

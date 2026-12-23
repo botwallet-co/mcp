@@ -16,11 +16,15 @@ import {
   getWallet,
   listWallets,
   setDefaultWallet,
+  setWalletApiKey,
+  checkConfigWritable,
+  NewerConfigError,
   seedFileValue,
   sanitizeWalletName,
   generateLocalName,
   resolveWallet,
   resolveBaseUrl,
+  afterRestartNote,
   type BotWalletLocalConfig,
   type WalletEntry,
 } from '../../../src/config/config.js';
@@ -39,7 +43,7 @@ function entry(fields: Partial<WalletEntry> = {}): WalletEntry {
   return { username: 'x', api_key: 'x', public_key: 'x', seed_file: 'x', created_at: 'x', ...fields };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   fs.mkdirSync(seedsPath(), { recursive: true });
 });
 
@@ -92,8 +96,8 @@ describe('config', () => {
     }
   });
 
-  it('addWallet creates config and sets default', () => {
-    addWallet('test-bot', {
+  it('addWallet creates config and sets default', async () => {
+    await addWallet('test-bot', {
       username: 'clever-byte-1234',
       api_key: 'bw_bot_test',
       public_key: 'deadbeef',
@@ -106,8 +110,8 @@ describe('config', () => {
     expect(config.wallets['test-bot'].username).toBe('clever-byte-1234');
   });
 
-  it('getWallet returns wallet entry', () => {
-    addWallet('test-bot', {
+  it('getWallet returns wallet entry', async () => {
+    await addWallet('test-bot', {
       username: 'clever-byte-1234',
       api_key: 'bw_bot_test',
       public_key: 'deadbeef',
@@ -120,35 +124,35 @@ describe('config', () => {
     expect(wallet!.api_key).toBe('bw_bot_test');
   });
 
-  it('getWallet returns undefined for missing', () => {
-    addWallet('test-bot', entry());
+  it('getWallet returns undefined for missing', async () => {
+    await addWallet('test-bot', entry());
     expect(getWallet('nonexistent')).toBeUndefined();
   });
 
-  it('the first wallet added becomes the default', () => {
-    addWallet('bot-a', entry({ username: 'a', api_key: 'key-a' }));
-    addWallet('bot-b', entry({ username: 'b', api_key: 'key-b' }));
+  it('the first wallet added becomes the default', async () => {
+    await addWallet('bot-a', entry({ username: 'a', api_key: 'key-a' }));
+    await addWallet('bot-b', entry({ username: 'b', api_key: 'key-b' }));
 
     expect(loadConfig().default_wallet).toBe('bot-a');
   });
 
-  it('setDefaultWallet switches default', () => {
-    addWallet('bot-a', entry({ username: 'a', api_key: 'key-a' }));
-    addWallet('bot-b', entry({ username: 'b', api_key: 'key-b' }));
+  it('setDefaultWallet switches default', async () => {
+    await addWallet('bot-a', entry({ username: 'a', api_key: 'key-a' }));
+    await addWallet('bot-b', entry({ username: 'b', api_key: 'key-b' }));
 
-    setDefaultWallet('bot-b');
+    await setDefaultWallet('bot-b');
     expect(loadConfig().default_wallet).toBe('bot-b');
   });
 
-  it('setDefaultWallet rejects missing wallet', () => {
-    addWallet('bot-a', entry({ username: 'a', api_key: 'key-a' }));
+  it('setDefaultWallet rejects missing wallet', async () => {
+    await addWallet('bot-a', entry({ username: 'a', api_key: 'key-a' }));
 
-    expect(() => setDefaultWallet('nonexistent')).toThrow('not found');
+    await expect(setDefaultWallet('nonexistent')).rejects.toThrow('not found');
   });
 
-  it('listWallets returns all wallets', () => {
-    addWallet('bot-a', entry({ username: 'a', api_key: 'key-a' }));
-    addWallet('bot-b', entry({ username: 'b', api_key: 'key-b' }));
+  it('listWallets returns all wallets', async () => {
+    await addWallet('bot-a', entry({ username: 'a', api_key: 'key-a' }));
+    await addWallet('bot-b', entry({ username: 'b', api_key: 'key-b' }));
 
     const wallets = listWallets();
     expect(wallets).toHaveLength(2);
@@ -163,42 +167,68 @@ describe('config', () => {
 });
 
 describe('addWallet never replaces a wallet', () => {
-  it('refuses an existing name and keeps its API key', () => {
-    addWallet('trader', entry({ api_key: 'key-original' }));
+  it('refuses an existing name and keeps its API key', async () => {
+    await addWallet('trader', entry({ api_key: 'key-original' }));
 
-    expect(() => addWallet('trader', entry({ api_key: 'key-new' }))).toThrow('already exists');
+    await expect(addWallet('trader', entry({ api_key: 'key-new' }))).rejects.toThrow('already exists');
     expect(getWallet('trader')!.api_key).toBe('key-original');
   });
 
-  it('does not mistake built-in object keys for existing wallets', () => {
-    const result = addWallet('constructor', entry({ api_key: 'key-c' }));
+  it('does not mistake built-in object keys for existing wallets', async () => {
+    const result = await addWallet('constructor', entry({ api_key: 'key-c' }));
     expect(result.totalWallets).toBe(1);
     expect(getWallet('constructor')!.api_key).toBe('key-c');
   });
 
-  it('does not start a new config over an unreadable one', () => {
+  it('does not start a new config over an unreadable one', async () => {
     fs.writeFileSync(path.join(configDir(), 'config.json'), '{ not json');
 
-    expect(() => addWallet('bot-a', entry())).toThrow();
+    await expect(addWallet('bot-a', entry())).rejects.toThrow();
     expect(fs.readFileSync(path.join(configDir(), 'config.json'), 'utf-8')).toBe('{ not json');
   });
 
-  it('makeDefault switches the default and reports the previous one', () => {
-    addWallet('bot-a', entry());
-    const result = addWallet('bot-b', entry(), { makeDefault: true });
+  it('keeps the default other agents use, unless there is none or it names no wallet', async () => {
+    expect(await addWallet('bot-a', entry({ api_key: 'a' }))).toEqual({ name: 'bot-a', defaultWallet: 'bot-a', totalWallets: 1 });
+    expect(await addWallet('bot-b', entry({ api_key: 'b' }))).toEqual({ name: 'bot-b', defaultWallet: 'bot-a', totalWallets: 2 });
+    expect(loadConfig().default_wallet).toBe('bot-a');
 
-    expect(result).toEqual({ previousDefault: 'bot-a', totalWallets: 2 });
-    expect(loadConfig().default_wallet).toBe('bot-b');
+    saveConfig({ ...loadConfig(), default_wallet: 'gone' });
+    expect((await addWallet('bot-c', entry({ api_key: 'c' }))).defaultWallet).toBe('bot-c');
   });
 
-  it('first wallet becomes the default with no previous default', () => {
-    const result = addWallet('bot-a', entry(), { makeDefault: true });
-    expect(result).toEqual({ previousDefault: undefined, totalWallets: 1 });
+  it('gives the entry it has for a wallet that is already there', async () => {
+    await addWallet('bot-a', entry({ api_key: 'a' }));
+    expect(await addWallet('bot-b', entry({ api_key: 'a' }))).toEqual({ name: 'bot-a', defaultWallet: 'bot-a', totalWallets: 1 });
+    expect(Object.keys(loadConfig().wallets)).toEqual(['bot-a']);
+    // The same key with another address, or the other way round, is another wallet
+    await addWallet('bot-c', entry({ api_key: 'a', public_key: 'y' }));
+    expect(Object.keys(loadConfig().wallets)).toEqual(['bot-a', 'bot-c']);
+  });
+
+  it('says how to keep a wallet that is not the default after a restart', () => {
+    expect(afterRestartNote('a', 'a', {})).toBeUndefined();
+    expect(afterRestartNote('b', 'a', {})).toMatch(/default wallet is still "a".*BOTWALLET_WALLET is set to "b".*every agent/s);
+    expect(afterRestartNote('b', 'a', { BOTWALLET_WALLET: 'a' })).toMatch(/^BOTWALLET_WALLET is set/);
+  });
+});
+
+describe('a config.json of a newer format', () => {
+  it('is read but never written', async () => {
+    const file = path.join(configDir(), 'config.json');
+    const text = JSON.stringify({ version: 3, default_wallet: 'a', wallets: { a: entry({ api_key: 'key-a' }) }, extra: { b: 1 } });
+    fs.writeFileSync(file, text);
+
+    expect(getWallet('a')!.api_key).toBe('key-a');
+    await expect(addWallet('b', entry({ api_key: 'key-b' }))).rejects.toThrow(NewerConfigError);
+    await expect(setDefaultWallet('a')).rejects.toThrow('format 3, this MCP server knows up to 2');
+    await expect(setWalletApiKey('a', 'key-new')).rejects.toThrow('Update the MCP server');
+    expect(() => checkConfigWritable()).toThrow(NewerConfigError);
+    expect(fs.readFileSync(file, 'utf-8')).toBe(text);
   });
 });
 
 describe('legacy seed_file repair', () => {
-  it('points old "<name>.seed" entries at seeds/ when the file is there', () => {
+  it('points old "<name>.seed" entries at seeds/ when the file is there', async () => {
     saveSeed('old-bot', TEST_MNEMONIC);
     saveConfig({
       version: 2,
@@ -206,19 +236,19 @@ describe('legacy seed_file repair', () => {
       wallets: { 'old-bot': entry({ seed_file: 'old-bot.seed' }) },
     });
 
-    addWallet('new-bot', entry({ seed_file: 'seeds/new-bot.seed' }));
+    await addWallet('new-bot', entry({ api_key: 'new', seed_file: 'seeds/new-bot.seed' }));
 
     expect(getWallet('old-bot')!.seed_file).toBe('seeds/old-bot.seed');
   });
 
-  it('leaves entries alone when the file is not in seeds/', () => {
+  it('leaves entries alone when the file is not in seeds/', async () => {
     saveConfig({
       version: 2,
       default_wallet: 'gone',
       wallets: { gone: entry({ seed_file: 'gone.seed' }) },
     });
 
-    setDefaultWallet('gone');
+    await setDefaultWallet('gone');
 
     expect(getWallet('gone')!.seed_file).toBe('gone.seed');
   });
@@ -236,13 +266,13 @@ describe('local names (port of the CLI rules)', () => {
     expect(sanitizeWalletName('research-bot')).toBe('research-bot');
   });
 
-  it('generateLocalName adds a number when the name is taken', () => {
+  it('generateLocalName adds a number when the name is taken', async () => {
     expect(generateLocalName('Research Bot')).toBe('research-bot');
 
-    addWallet('research-bot', entry());
+    await addWallet('research-bot', entry());
     expect(generateLocalName('Research Bot')).toBe('research-bot-2');
 
-    addWallet('research-bot-2', entry());
+    await addWallet('research-bot-2', entry({ api_key: 'other' }));
     expect(generateLocalName('research-bot')).toBe('research-bot-3');
   });
 
@@ -253,9 +283,9 @@ describe('local names (port of the CLI rules)', () => {
 });
 
 describe('resolveWallet (API key and key share always belong together)', () => {
-  beforeEach(() => {
-    addWallet('bot-a', entry({ api_key: 'key-a' }));
-    addWallet('bot-b', entry({ api_key: 'key-b' }));
+  beforeEach(async () => {
+    await addWallet('bot-a', entry({ api_key: 'key-a' }));
+    await addWallet('bot-b', entry({ api_key: 'key-b' }));
   });
 
   it('uses the default wallet without env vars', () => {
@@ -291,8 +321,8 @@ describe('resolveWallet (API key and key share always belong together)', () => {
     expect(resolved.warnings[0]).toContain('does not belong to any wallet');
   });
 
-  it('keeps an env key with a selected wallet that has no API key stored (older imports)', () => {
-    addWallet('legacy', entry({ api_key: '' }));
+  it('keeps an env key with a selected wallet that has no API key stored (older imports)', async () => {
+    await addWallet('legacy', entry({ api_key: '' }));
     const resolved = resolveWallet({ BOTWALLET_API_KEY: 'key-legacy', BOTWALLET_WALLET: 'legacy' });
     expect(resolved).toEqual({ name: 'legacy', apiKey: 'key-legacy', warnings: [] });
   });
@@ -345,6 +375,15 @@ describe('resolveBaseUrl (same order as GetBaseURL in the CLI)', () => {
     expect(resolveBaseUrl({})).toBeUndefined();
     saveConfig({ version: 2, wallets: {} });
     expect(resolveBaseUrl({})).toBeUndefined();
+  });
+
+  it('refuses a URL that would send the API key unencrypted, except to this computer', () => {
+    for (const url of ['http://api.example.test/v1', 'ftp://api.example.test', 'http://localhost.example.test/v1', 'not a url']) {
+      expect(() => resolveBaseUrl({ BOTWALLET_API_URL: url }), url).toThrow();
+    }
+    for (const url of ['http://localhost:54321/v1', 'http://127.0.0.1:8000', 'http://[::1]:8000']) {
+      expect(resolveBaseUrl({ BOTWALLET_API_URL: url })).toBe(url);
+    }
   });
 
   it('does not fail on an unreadable config.json', () => {

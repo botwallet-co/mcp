@@ -2,7 +2,7 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { BotWallet } from './sdk/index.js';
 import { createServer } from './server.js';
-import { configExists, resolveBaseUrl, resolveWallet, seedExists } from './config/index.js';
+import { resolveBaseUrl, resolveWallet, seedExists } from './config/index.js';
 import type { ConfigContext } from './types.js';
 
 async function main() {
@@ -13,12 +13,10 @@ async function main() {
   }
   const walletName = resolved.name;
   const apiKey = resolved.apiKey;
-  const hasConfig = configExists();
   const hasSeed = walletName ? seedExists(walletName) : false;
 
   const config: ConfigContext = {
     walletName,
-    hasConfig,
     hasSeed,
   };
 

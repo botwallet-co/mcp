@@ -2,38 +2,44 @@
 // (packages/cli-go/x402), which payment options Botwallet can pay, the payment
 // header, and which addresses the MCP refuses to call. fetch and DNS are mocked.
 
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 
 const dns = vi.hoisted(() => ({ answers: new Map<string, string[]>() }));
-vi.mock('node:dns/promises', () => ({
-  lookup: vi.fn(async (host: string) => {
+vi.mock('node:dns', () => ({
+  lookup: (host: string, _options: object, done: (e: Error | null, a: object[]) => void) => {
     const answer = dns.answers.get(host);
-    if (!answer) throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: 'ENOTFOUND' });
-    return answer.map(address => ({ address, family: address.includes(':') ? 6 : 4 }));
-  }),
+    if (!answer) return done(Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: 'ENOTFOUND' }), []);
+    done(null, answer.map(address => ({ address, family: address.includes(':') ? 6 : 4 })));
+  },
+}));
+// The requests themselves are tested in request.test.ts
+vi.mock('../../../src/x402/request.js', () => ({
+  sendRequest: (url: string, request: RequestInit) => fetch(url, request),
 }));
 
 import {
   checkAnsweringHost,
   checkPaidRequest,
-  checkUrl,
+  encodeUrl,
   fetchWithPayment,
+  paidTimeoutMs,
   probeUrl,
-  readResponseBody,
+  readResponseBytes,
   requireHttps,
-  validateUrl,
-  X402RequestError,
 } from '../../../src/x402/client.js';
+import { checkHost, publicLookup, validateUrl, X402RequestError } from '../../../src/x402/addresses.js';
 import {
   availableNetworks,
   buildXPaymentHeader,
   findSolanaOption,
   getAmount,
-  isPayableOption,
-  normalizeSolanaNetwork,
+  serverNetworkName,
   parse402Response,
+  parsePaymentResponse,
+  whyNotPayable,
   type X402PaymentOption,
 } from '../../../src/x402/parser.js';
+import encodeCases from '../../fixtures/encode-url.json' with { type: 'json' };
 import { testAddress, USDC_DEVNET, USDC_MAINNET } from '../../helpers/solana-messages.js';
 
 const PAY_TO = testAddress('merchant');
@@ -51,6 +57,21 @@ const base64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('
 afterEach(() => {
   vi.unstubAllGlobals();
   dns.answers.clear();
+});
+
+// The cases are the CLI's (TestEncodeURL in packages/cli-go/x402)
+describe('encodeUrl', () => {
+  it.each(encodeCases.cases)('$name', ({ url, want }) => {
+    expect(encodeUrl(url)).toBe(want);
+    expect(encodeUrl(want)).toBe(want);
+  });
+
+  it('reads a long run of spaces once', () => {
+    const run = ' '.repeat(200_000);
+    const started = performance.now();
+    expect(encodeUrl(`${run}https://h.co/${run}x${run}`)).toBe(`https://h.co/${'%20'.repeat(200_000)}x`);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
 });
 
 describe('parse402Response', () => {
@@ -82,7 +103,7 @@ describe('parse402Response', () => {
     const pr = await parse402Response(new Response('', { status: 402, headers: { 'Payment-Required': header } }));
     expect(pr.x402Version).toBe(2);
     expect(getAmount(pr.accepts[0])).toBe('25000');
-    expect(normalizeSolanaNetwork(pr.accepts[0].network)).toBe('solana');
+    expect(serverNetworkName(pr.accepts[0])).toBe('solana-mainnet');
   });
 
   it('accepts an unpadded header and falls back to it when the body has no options', async () => {
@@ -138,20 +159,17 @@ describe('getAmount', () => {
 });
 
 describe('Solana networks', () => {
-  it('converts to the names the Botwallet server accepts', () => {
+  it('tells the Botwallet server which Solana network an offer is for', () => {
     const cases: Record<string, string> = {
-      solana: 'solana',
-      'solana-mainnet': 'solana',
-      [CAIP2_MAINNET]: 'solana',
+      solana: 'solana-mainnet',
+      'solana-mainnet': 'solana-mainnet',
+      [CAIP2_MAINNET]: 'solana-mainnet',
       'solana-devnet': 'solana-devnet',
       'Solana-Devnet': 'solana-devnet',
       [CAIP2_DEVNET]: 'solana-devnet',
-      base: 'base',
-      // A Solana cluster Botwallet doesn't pay on stays as it is, as in the CLI
-      'solana-testnet': 'solana-testnet',
     };
     for (const [input, want] of Object.entries(cases)) {
-      expect(normalizeSolanaNetwork(input), input).toBe(want);
+      expect(serverNetworkName(usdcOption({ network: input })), input).toBe(want);
     }
   });
 
@@ -180,7 +198,7 @@ describe('which payment options Botwallet can pay', () => {
   ];
   for (const [name, change, want] of cases) {
     it(`${name}: ${want ? 'payable' : 'not payable'}`, () => {
-      expect(isPayableOption(usdcOption(change))).toBe(want);
+      expect(findSolanaOption({ accepts: [usdcOption(change)] }) !== undefined).toBe(want);
     });
   }
 
@@ -196,20 +214,40 @@ describe('which payment options Botwallet can pay', () => {
     expect(findSolanaOption({ accepts: pr.accepts.slice(0, 2) })).toBeUndefined();
   });
 
-  it('copes with requirements that list no options', () => {
-    expect(findSolanaOption({} as never)).toBeUndefined();
-    expect(availableNetworks({} as never)).toEqual([]);
+  it('refuses what the CLI refuses, and says why', () => {
+    const devnet = usdcOption({ network: 'solana-devnet', asset: USDC_DEVNET });
+    const facilitator = usdcOption({ extra: { feePayer: testAddress('facilitator') } });
+    const cases: Array<[X402PaymentOption, number | undefined, string]> = [
+      [devnet, 1, 'The API asks for USDC on Solana devnet, and this wallet is on Solana mainnet. Nothing was prepared or paid.'],
+      [usdcOption(), 2, 'The API uses x402 version 2. Botwallet pays x402 version 1. Nothing was prepared or paid.'],
+      [facilitator, 1, 'The API wants its own account to pay the Solana network fee (extra.feePayer).'],
+      [usdcOption({ network: 'base', asset: BASE_USDC }), 1, 'No option to pay in USDC on Solana.'],
+    ];
+    for (const [option, x402Version, why] of cases) {
+      const pr = { accepts: [option], x402Version };
+      expect(findSolanaOption(pr, 'mainnet-beta')).toBeUndefined();
+      expect(whyNotPayable(pr, 'mainnet-beta')).toContain(why);
+    }
+    // Another server's wallet can be on devnet
+    expect(findSolanaOption({ accepts: [devnet], x402Version: 1 }, '')).toBe(devnet);
   });
 });
 
-describe('buildXPaymentHeader', () => {
-  it('writes the same bytes as the CLI (Go sorts the JSON keys)', () => {
-    expect(buildXPaymentHeader('AQID', 'mainnet-beta'))
-      .toBe('{"network":"mainnet-beta","payload":{"signature":"AQID","transaction":"AQID"},"scheme":"exact","x402Version":1}');
+describe('payment headers', () => {
+  it('writes the x402 version 1 payload the CLI writes, in base64', () => {
+    const json = (header: string) => Buffer.from(header, 'base64').toString();
+    expect(json(buildXPaymentHeader('AQID', CAIP2_MAINNET)))
+      .toBe(`{"x402Version":1,"scheme":"exact","network":"${CAIP2_MAINNET}","payload":{"transaction":"AQID"}}`);
+    expect(JSON.parse(json(buildXPaymentHeader('AQID', ''))).network).toBe('solana');
   });
 
-  it('defaults the network to solana, as the CLI does', () => {
-    expect(JSON.parse(buildXPaymentHeader('AQID', '')).network).toBe('solana');
+  it('reads what the API reports about the payment', () => {
+    const report = { success: true, transaction: '5sig', network: 'solana', payer: 'me' };
+    const read = (value: string) => parsePaymentResponse(new Headers({ 'x-payment-response': value }));
+    expect(read(base64(report))).toMatchObject(report);
+    expect(read(base64(report).replace(/=+$/, ''))).toMatchObject(report);
+    expect(read('not base64!')).toBeUndefined();
+    expect(parsePaymentResponse(new Headers())).toBeUndefined();
   });
 });
 
@@ -238,6 +276,11 @@ describe('validateUrl', () => {
     'http://100.64.0.1/',
     'http://100.100.100.200/',
     'http://224.0.0.1/',
+    // NAT64 and 6to4 forms of 127.0.0.1, 10.1.2.3 and 169.254.169.254
+    'http://[64:ff9b::7f00:1]/',
+    'http://[64:ff9b::10.1.2.3]/',
+    'http://[64:ff9b:1::1]/',
+    'http://[2002:a9fe:a9fe::1]/',
   ];
   for (const url of refused) {
     it(`refuses ${url}`, () => {
@@ -252,48 +295,71 @@ describe('validateUrl', () => {
     expect(() => validateUrl('not a url')).toThrow(/Invalid URL/);
   });
 
-  for (const url of ['https://api.example.com/data', 'http://8.8.8.8/', 'https://[2606:4700:4700::1111]/', 'http://172.32.0.1/', 'http://100.128.0.1/']) {
+  for (const url of ['https://api.example.com/data', 'http://8.8.8.8/', 'https://[2606:4700:4700::1111]/', 'http://172.32.0.1/', 'http://100.128.0.1/', 'https://[64:ff9b::8.8.8.8]/']) {
     it(`allows ${url}`, () => {
       expect(() => validateUrl(url)).not.toThrow();
     });
   }
 });
 
-describe('checkUrl', () => {
-  it('refuses a host name that points to a local address', async () => {
+describe('host names', () => {
+  type Answer = { error: Error | null; address: unknown };
+  const connectTo = (host: string, all: boolean) => new Promise<Answer>(resolve =>
+    publicLookup(host, { all }, (error, address) => resolve({ error, address })));
+
+  it('refuses a name when any address it points to is local, also for the connection itself', async () => {
     dns.answers.set('metadata.google.internal', ['169.254.169.254']);
     dns.answers.set('rebind.example.com', ['93.184.215.14', '127.0.0.1']);
     dns.answers.set('v6.example.com', ['::1']);
-    await expect(checkUrl('http://metadata.google.internal/computeMetadata/v1/')).rejects.toThrow(X402RequestError);
-    await expect(checkUrl('https://rebind.example.com/')).rejects.toThrow(/rebind\.example\.com is 127\.0\.0\.1/);
-    await expect(checkUrl('https://v6.example.com/')).rejects.toThrow(X402RequestError);
+    for (const host of dns.answers.keys()) {
+      await expect(checkHost(host)).rejects.toThrow(X402RequestError);
+      for (const all of [true, false]) expect((await connectTo(host, all)).error).toBeInstanceOf(X402RequestError);
+    }
+    await expect(checkHost('rebind.example.com')).rejects.toThrow(/rebind\.example\.com is 127\.0\.0\.1/);
   });
 
-  it('allows a host name with only public addresses', async () => {
+  it('a name that changes after it was checked still gets no connection to a local address', async () => {
+    dns.answers.set('api.example.com', ['93.184.215.14']);
+    await expect(checkHost('api.example.com')).resolves.toBeUndefined();
+    dns.answers.set('api.example.com', ['127.0.0.1']);
+    expect((await connectTo('api.example.com', true)).error).toBeInstanceOf(X402RequestError);
+  });
+
+  it('connects to the addresses it checked', async () => {
     dns.answers.set('api.example.com', ['93.184.215.14', '2606:2800:21f:cb07:6820:80da:af6b:8b2c']);
-    await expect(checkUrl('https://api.example.com/data')).resolves.toBeInstanceOf(URL);
+    expect(await connectTo('api.example.com', false)).toEqual({ error: null, address: '93.184.215.14' });
+    expect((await connectTo('api.example.com', true)).address).toHaveLength(2);
   });
 
   it('reports a failed lookup as a plain error, not as a refused address', async () => {
-    const err = await checkUrl('https://nowhere.example.com/').catch(e => e);
-    expect(err).toBeInstanceOf(Error);
+    const err = await checkHost('nowhere.example.com').catch((e: unknown) => e as Error) as Error;
     expect(err).not.toBeInstanceOf(X402RequestError);
     expect(err.message).toMatch(/Could not find nowhere\.example\.com/);
   });
 });
 
 describe('requireHttps and checkPaidRequest', () => {
+  beforeEach(() => { dns.answers.set('api.example.com', ['93.184.215.14']); });
+
   it('refuses to pay over plain HTTP', async () => {
     expect(() => requireHttps('http://api.example.com/data')).toThrow(/HTTPS/);
-    dns.answers.set('api.example.com', ['93.184.215.14']);
-    await expect(checkPaidRequest('http://api.example.com/data', {})).rejects.toThrow(X402RequestError);
-    await expect(checkPaidRequest('https://api.example.com/data', {})).resolves.toBeUndefined();
+    await expect(checkPaidRequest('http://api.example.com/data', 'GET', {})).rejects.toThrow(X402RequestError);
+    await expect(checkPaidRequest('https://api.example.com/data', 'GET', {})).resolves.toBeUndefined();
   });
 
-  it('refuses an invalid header before anything is signed', async () => {
-    dns.answers.set('api.example.com', ['93.184.215.14']);
-    await expect(checkPaidRequest('https://api.example.com/data', { 'Bad Header': 'x' }))
-      .rejects.toThrow(X402RequestError);
+  it('refuses a method or header that cannot be sent, before anything is signed', async () => {
+    const url = 'https://api.example.com/data';
+    await expect(checkPaidRequest(url, 'GET /', {})).rejects.toThrow(X402RequestError);
+    await expect(checkPaidRequest(url, 'GET', { 'Bad Header': 'x' })).rejects.toThrow(X402RequestError);
+    await expect(checkPaidRequest(url, 'GET', { Host: 'other.example' })).rejects.toThrow(/Host header/);
+  });
+
+  it('waits for a paid answer as long as the offer says, within bounds', () => {
+    expect(paidTimeoutMs(5)).toBe(30_000);
+    expect(paidTimeoutMs(60)).toBe(70_000);
+    expect(paidTimeoutMs(86_400)).toBe(180_000);
+    expect(paidTimeoutMs(undefined)).toBe(180_000);
+    expect(paidTimeoutMs(0)).toBe(180_000);
   });
 });
 
@@ -354,7 +420,6 @@ describe('probeUrl', () => {
 
     await expect(probeUrl('https://api.example.com/start')).rejects.toThrow(/private or local/);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][1]).toMatchObject({ redirect: 'manual' });
   });
 
   it('returns where the answer came from, as GET after a 303, without credentials for another site', async () => {
@@ -369,13 +434,36 @@ describe('probeUrl', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const probe = await probeUrl('https://api.example.com/q', 'POST',
-      { Authorization: 'Bearer abc', 'Content-Type': 'application/json' }, '{"q":1}');
+      { Authorization: 'Bearer abc', 'X-Api-Key': 'abc', 'Accept-Language': 'de', 'Content-Type': 'application/json' }, '{"q":1}');
     expect(probe).toMatchObject({ url: 'https://pay.example.net/q2', method: 'GET' });
     const second = fetchMock.mock.calls[1][1]!;
     expect(second.method).toBe('GET');
     expect(second.body).toBeUndefined();
     expect(new Headers(second.headers).get('authorization')).toBeNull();
+    expect(new Headers(second.headers).get('x-api-key')).toBeNull();
+    expect(new Headers(second.headers).get('accept-language')).toBe('de');
     expect(new Headers(second.headers).get('content-type')).toBeNull();
+  });
+
+  it('sends a body with GET too, until a redirect drops it', async () => {
+    dns.answers.set('api.example.com', ['93.184.215.14']);
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      const [, status] = /\/(\d+)$/.exec(url) ?? [];
+      return status
+        ? new Response(null, { status: Number(status), headers: { location: '/data' } })
+        : new Response('', { status: 402 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const direct = await probeUrl('https://api.example.com/data', 'GET', {}, '{"q":1}');
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'GET', body: '{"q":1}' });
+    expect(direct).toMatchObject({ method: 'GET', body: '{"q":1}' });
+    for (const [status, want] of [[301, undefined], [302, undefined], [303, undefined], [307, '{"q":1}'], [308, '{"q":1}']] as const) {
+      const probe = await probeUrl(`https://api.example.com/${status}`, 'GET', {}, '{"q":1}');
+      expect(probe.body, String(status)).toBe(want);
+      expect(fetchMock.mock.lastCall![1]!.body, String(status)).toBe(want);
+    }
+    expect((await probeUrl('https://api.example.com/data', 'GET', {}, '')).body).toBeUndefined();
   });
 
   it('stops after 5 redirects', async () => {
@@ -396,8 +484,15 @@ describe('fetchWithPayment', () => {
     const headers = new Headers(init.headers);
     expect(headers.get('x-payment')).toBe('signed');
     expect(headers.get('accept')).toBe('application/json');
-    expect(init).toMatchObject({ method: 'POST', body: '{"q":1}', redirect: 'manual' });
+    expect(init).toMatchObject({ method: 'POST', body: '{"q":1}' });
     expect(init.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('sends a body with GET too', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response('ok'));
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchWithPayment('https://api.example.com/data', 'GET', {}, '{"q":1}', 'signed');
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'GET', body: '{"q":1}' });
   });
 
   it('never sends a payment over plain HTTP', async () => {
@@ -409,10 +504,26 @@ describe('fetchWithPayment', () => {
   });
 });
 
-describe('readResponseBody', () => {
+describe('readResponseBytes', () => {
+  const read = async (body: ConstructorParameters<typeof Response>[0], max: number) => {
+    const { bytes, ...rest } = await readResponseBytes(new Response(body), max);
+    return { text: new TextDecoder().decode(bytes), ...rest };
+  };
+
   it('keeps at most the size limit', async () => {
-    const out = await readResponseBody(new Response('a'.repeat(100)), 10);
-    expect(out).toEqual({ text: 'a'.repeat(10), truncated: true });
-    expect(await readResponseBody(new Response('short'), 10)).toEqual({ text: 'short', truncated: false });
+    expect(await read('a'.repeat(100), 10)).toEqual({ text: 'a'.repeat(10), truncated: true });
+    expect(await read('short', 10)).toEqual({ text: 'short', truncated: false });
+  });
+
+  it('keeps what arrived when the connection breaks', async () => {
+    let sent = false;
+    const broken = new ReadableStream({
+      pull(controller) {
+        if (sent) controller.error(new Error('socket hang up'));
+        else controller.enqueue(new TextEncoder().encode('half'));
+        sent = true;
+      },
+    });
+    expect(await read(broken, 10)).toMatchObject({ text: 'half', error: { message: 'socket hang up' } });
   });
 });

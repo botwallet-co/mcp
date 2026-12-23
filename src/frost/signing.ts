@@ -7,6 +7,8 @@
 //   Round 2: Compute partial signature z1 = r1 + k*s1, send to server
 //   Server:  Aggregates z = z1+z2, assembles full Ed25519 sig, submits to Solana
 //
+// Rounds of one wallet run one at a time (round-queue.ts).
+//
 // Before the partial signature is computed, Key 1 checks what it signs: the
 // group key must be this wallet's address, and the message must move only
 // what the agent agreed to (solana/verify-transaction.ts). On any mismatch
@@ -16,6 +18,8 @@ import { BotWalletError, hasCode, type BotWallet } from '../sdk/index.js';
 import { base64ToBytes, bytesToBase64 } from '../utils/bytes.js';
 import { generateNonce, partialSign } from './core.js';
 import { keyShareFromMnemonic, decodePoint } from './encoding.js';
+import { inTurn } from './round-queue.js';
+import type { KeyShare } from './types.js';
 import { bytesEqual, decodeAddress, encodeAddress } from '../solana/message.js';
 import {
   TransactionCheckError,
@@ -33,6 +37,21 @@ export interface SigningCheck {
   walletAddress?: string;
   /** What the agent agreed to send. */
   transfer: ExpectedTransfer;
+  /** Aborted when the MCP client cancels the tool call: Key 1 then doesn't sign. */
+  signal?: AbortSignal;
+}
+
+/** The tool call was cancelled before Key 1 signed. Nothing was signed or sent. */
+export class SigningCancelledError extends Error {
+  constructor() {
+    super('This call was cancelled before Key 1 signed');
+    this.name = 'SigningCancelledError';
+  }
+}
+
+/** Throws SigningCancelledError once `signal` is aborted. */
+export function stopIfCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new SigningCancelledError();
 }
 
 /**
@@ -107,6 +126,18 @@ async function checkedPartialSign(
 ): Promise<PartialSignature> {
   const messageBytes = base64ToBytes(messageBase64);
   const keyShare = keyShareFromMnemonic(mnemonic);
+  return inTurn(bytesToBase64(keyShare.public), () => signingRound(sdk, keyShare, transactionId, messageBytes, check));
+}
+
+async function signingRound(
+  sdk: BotWallet,
+  keyShare: KeyShare,
+  transactionId: string,
+  messageBytes: Uint8Array,
+  check: SigningCheck,
+): Promise<PartialSignature> {
+  // It may have waited for its turn
+  stopIfCancelled(check.signal);
 
   // Round 1: Generate nonce, exchange commitments with server
   const nonce = generateNonce();
@@ -150,6 +181,9 @@ async function checkedPartialSign(
   // Only sign the transfer the agent agreed to
   verifyTransferMessage(messageBytes, groupKeyBytes, check.transfer);
 
+  // The last moment a cancelled call can stop: past this line the transfer may be sent
+  stopIfCancelled(check.signal);
+
   // Round 2: Compute partial signature z1 = r1 + k*s1
   const result = partialSign(
     messageBytes,
@@ -168,6 +202,7 @@ async function checkedPartialSign(
  * transaction, computes the partial sig and sends it for submission.
  *
  * Throws TransactionCheckError when Key 1 refuses to sign,
+ * SigningCancelledError when the tool call was cancelled before it signed,
  * SubmitOutcomeUnknownError when the transaction may have been sent but the
  * result is not known, and a BotWalletError with a code in SENT_CODES when the
  * server says it was sent (confirmed or not yet). Any other error means

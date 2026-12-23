@@ -2,12 +2,18 @@
 // the client has no API key (tests/e2e covers the live API).
 
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+const testHome = path.join(os.tmpdir(), `bw-server-test-${Date.now()}`);
+vi.mock('node:os', async () => (await import('../helpers/temp-home.js')).osWithHome(() => testHome));
+
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { BotWallet } from '../../src/sdk/index.js';
 import { ALL_TOOLS } from '../../src/tools/index.js';
 import { MCP_VERSION } from '../../src/utils/version.js';
 import { connectClient, resultText } from '../helpers/harness.js';
-import { readFileSync } from 'node:fs';
 
 describe('MCP server integration', () => {
   let client: Client;
@@ -59,6 +65,7 @@ describe('MCP server integration', () => {
       'botwallet_rename',
       'botwallet_wallet_list',
       'botwallet_wallet_use',
+      'botwallet_wallet_set_api_key',
       'botwallet_lookup',
       'botwallet_can_i_afford',
       'botwallet_pay',
@@ -188,6 +195,16 @@ describe('MCP server integration', () => {
 
     expect(result.isError).toBe(true);
     expect(resultText(result)).toContain('validation error');
+  });
+
+  it('refuses arguments with more values than any real call has', async () => {
+    const result = await client.callTool({
+      name: 'botwallet_events',
+      arguments: { types: Array(1001).fill('payment_completed') },
+    });
+
+    expect(result.isError).toBe(true);
+    expect(resultText(result)).toContain('more than the maximum of 1000 elements');
   });
 
   it('botwallet_info returns auth error without API key', async () => {

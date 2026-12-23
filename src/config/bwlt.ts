@@ -190,7 +190,7 @@ export class BwltPayloadError extends Error {
 }
 
 /** Join the words of a mnemonic with single spaces. */
-function normalizeMnemonic(mnemonic: string): string {
+export function normalizeMnemonic(mnemonic: string): string {
   return mnemonic.trim().split(/\s+/).join(' ');
 }
 

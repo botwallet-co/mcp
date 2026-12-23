@@ -1,32 +1,15 @@
 import { describe, it, expect } from 'vitest';
 import { ed25519 } from '@noble/curves/ed25519';
 import {
-  generateKeyShare,
   computeGroupKey,
   generateNonce,
   partialSign,
   verifyPartialSig,
   aggregateSignatures,
 } from '../../../src/frost/core.js';
+import { generateKeyShare } from '../../helpers/key-share.js';
 
 describe('FROST core', () => {
-  it('generateKeyShare produces valid key pair', () => {
-    const share = generateKeyShare();
-
-    expect(share.secret).toHaveLength(32);
-    expect(share.public).toHaveLength(32);
-    // Public key should be a valid Ed25519 point
-    expect(() => ed25519.ExtendedPoint.fromHex(share.public)).not.toThrow();
-  });
-
-  it('generateKeyShare produces unique shares', () => {
-    const s1 = generateKeyShare();
-    const s2 = generateKeyShare();
-
-    expect(Buffer.from(s1.secret).toString('hex'))
-      .not.toBe(Buffer.from(s2.secret).toString('hex'));
-  });
-
   it('computeGroupKey combines two public keys', () => {
     const s1 = generateKeyShare();
     const s2 = generateKeyShare();

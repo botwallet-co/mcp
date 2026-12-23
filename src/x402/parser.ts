@@ -2,11 +2,13 @@
 //
 // Ported from the CLI (packages/cli-go/x402: parser.go, types.go and the
 // network names of discover.go), which is the reference: the 402 is read from
-// the JSON body (v1) or the base64 Payment-Required header (v2), and the
-// payment header has the CLI's envelope.
+// the JSON body or the base64 Payment-Required header (v2), and the payment
+// header is x402 version 1's.
 
 import { usdcMintFor } from '../solana/index.js';
-import { readResponseBody } from './client.js';
+import { readResponseBytes } from './client.js';
+import type { ApiResponse } from './request.js';
+import { cutText } from '../utils/untrusted.js';
 
 /** Largest 402 body read for payment requirements (as the CLI). */
 const MAX_402_BODY = 1024 * 1024;
@@ -87,8 +89,9 @@ function decodeBase64(value: string): string | null {
  * first, then the base64 "Payment-Required" header (v2). Reads the body.
  * Throws an Error saying what is missing.
  */
-export async function parse402Response(response: Response): Promise<X402Requirements> {
-  const { text, truncated } = await readResponseBody(response, MAX_402_BODY);
+export async function parse402Response(response: Pick<ApiResponse, 'body' | 'headers'>): Promise<X402Requirements> {
+  const { bytes, truncated } = await readResponseBytes(response, MAX_402_BODY);
+  const text = new TextDecoder().decode(bytes);
   if (truncated) {
     throw new Error('402 response body exceeds 1 MB, so it is not a valid x402 response');
   }
@@ -120,7 +123,8 @@ export async function parse402Response(response: Response): Promise<X402Requirem
   }
   const fromHeader = toRequirements(json);
   if (!fromHeader) throw new Error('payment-required header contains no payment options');
-  return fromHeader;
+  // Only version 2 uses this header
+  return { ...fromHeader, x402Version: Math.max(fromHeader.x402Version ?? 2, 2) };
 }
 
 /** The price in the option's own base units: v2 `amount`, else v1 `maxAmountRequired`. */
@@ -144,59 +148,138 @@ function solanaCluster(network: string): 'mainnet' | 'devnet' | null {
   return null;
 }
 
-/**
- * The name the Botwallet server takes for a network it pays on (isPayableOption):
- * "solana" for mainnet, "solana-devnet" for devnet, CAIP-2 ids included. Any
- * other network is returned unchanged, as NormalizeSolanaNetwork does in the CLI
- * (x402/discover.go).
- */
-export function normalizeSolanaNetwork(network: string): string {
-  switch (solanaCluster(network)) {
-    case 'mainnet': return 'solana';
-    case 'devnet': return 'solana-devnet';
-    default: return network;
+/** The x402 version whose payments this package writes. */
+const SUPPORTED_VERSION = 1;
+
+/** The Solana cluster of an option ('mainnet-beta' or 'devnet'), or '' for a network Botwallet does not pay on. */
+export function optionCluster(option: X402PaymentOption): string {
+  switch (solanaCluster(option.network)) {
+    case 'mainnet': return 'mainnet-beta';
+    case 'devnet': return 'devnet';
+    default: return '';
   }
 }
 
 /**
- * True when Botwallet can pay this option: the "exact" scheme, on Solana
- * mainnet or devnet, priced in the USDC that Botwallet pays with there. A
- * price in any other token is in that token's own units, so paying it as USDC
- * would charge the wrong amount.
+ * The network name sent to the Botwallet server for an offer it can pay: which
+ * Solana network it is for, so the server refuses one it is not on. An API may
+ * write either as a CAIP-2 id, which the server does not take. The CLI's
+ * x402NetworkSent.
  */
-export function isPayableOption(option: X402PaymentOption): boolean {
+export function serverNetworkName(option: X402PaymentOption): string {
+  return optionCluster(option) === 'devnet' ? 'solana-devnet' : 'solana-mainnet';
+}
+
+/** The network name in X-PAYMENT for a cluster, when the API's own name for it isn't known. */
+export function networkName(cluster: string): string {
+  return cluster === 'devnet' ? 'solana-devnet' : 'solana';
+}
+
+/** The account the offer names to pay the network fee, or ''. */
+function feePayer(option: X402PaymentOption): string {
+  return str(option.extra?.feePayer) ?? '';
+}
+
+/**
+ * The "exact" scheme, on Solana mainnet or devnet, priced in the USDC that
+ * Botwallet pays with there. A price in any other token is in that token's own
+ * units, so paying it as USDC would charge the wrong amount.
+ */
+function isUsdcOnSolana(option: X402PaymentOption): boolean {
   if ((option.scheme ?? '').toLowerCase() !== 'exact') return false;
   const cluster = solanaCluster(option.network);
   return cluster !== null && option.asset === usdcMintFor(cluster);
 }
 
-/** The first option Botwallet can pay (isPayableOption), if any. */
-export function findSolanaOption(requirements: X402Requirements): X402PaymentOption | undefined {
-  return (requirements.accepts ?? []).find(isPayableOption);
+/**
+ * The first option Botwallet can pay from a wallet on `cluster`
+ * ('mainnet-beta' or 'devnet'; '' when it is not known): USDC on Solana, in x402
+ * version 1, without a fee payer of the API's own.
+ */
+export function findSolanaOption(requirements: X402Requirements, cluster = ''): X402PaymentOption | undefined {
+  if ((requirements.x402Version ?? 1) > SUPPORTED_VERSION) return undefined;
+  return requirements.accepts.find(option => isUsdcOnSolana(option) && !feePayer(option) &&
+    (!cluster || optionCluster(option) === cluster));
 }
 
-/** The networks the API accepts, without repeats. */
+const clusterName = (cluster: string) => (cluster === 'mainnet-beta' ? 'mainnet' : cluster);
+
+/** For a 402 answer findSolanaOption finds nothing in: what stops Botwallet from paying it. */
+export function whyNotPayable(requirements: X402Requirements, cluster = ''): string {
+  const nothingPaid = ' Nothing was prepared or paid.';
+  for (const option of requirements.accepts) {
+    if (!isUsdcOnSolana(option)) continue;
+    const offered = optionCluster(option);
+    if (cluster && offered !== cluster) {
+      return `The API asks for USDC on Solana ${clusterName(offered)}, and this wallet is on Solana ` +
+        `${clusterName(cluster)}.${nothingPaid}`;
+    }
+    if ((requirements.x402Version ?? 1) > SUPPORTED_VERSION) {
+      return `The API uses x402 version ${requirements.x402Version}. Botwallet pays x402 version ${SUPPORTED_VERSION}.${nothingPaid}`;
+    }
+    if (feePayer(option)) {
+      return 'The API wants its own account to pay the Solana network fee (extra.feePayer). ' +
+        `Botwallet's payments always have Botwallet as the fee payer, so the API would refuse them.${nothingPaid}`;
+    }
+  }
+  return `No option to pay in USDC on Solana. Botwallet pays in USDC on Solana only.${nothingPaid}`;
+}
+
+/** The networks the API accepts, without repeats: the first 20, as an offer can list any number. */
 export function availableNetworks(requirements: X402Requirements): string[] {
   const seen = new Set<string>();
   const networks: string[] = [];
-  for (const option of requirements.accepts ?? []) {
+  for (const option of requirements.accepts) {
+    if (networks.length >= 20) break;
     const key = option.network.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    networks.push(option.network);
+    networks.push(cutText(option.network, 100));
   }
   return networks;
 }
 
 /**
- * Build the X-Payment header for an authenticated request, exactly as the
- * CLI's BuildXPaymentHeader writes it (same fields, in the same order).
+ * The value of the X-PAYMENT request header for a signed Solana transaction
+ * (base64): the x402 version 1 payment payload as JSON, in base64. `network`
+ * is the name the API's offer used, which the API compares with the one it
+ * asked for. The CLI's BuildXPaymentHeader writes the same.
  */
 export function buildXPaymentHeader(signedTx: string, network: string): string {
-  return JSON.stringify({
-    network: network || 'solana',
-    payload: { signature: signedTx, transaction: signedTx },
+  return Buffer.from(JSON.stringify({
+    x402Version: SUPPORTED_VERSION,
     scheme: 'exact',
-    x402Version: 1,
-  });
+    network: network || 'solana',
+    payload: { transaction: signedTx },
+  }), 'utf8').toString('base64');
+}
+
+/** What an API reports about the payment. It is the API's own word, not checked on chain. */
+export interface X402PaymentResponse {
+  success: boolean;
+  /** Solana signature. */
+  transaction?: string;
+  network?: string;
+  payer?: string;
+  errorReason?: string;
+}
+
+/** The X-PAYMENT-RESPONSE header of an answer (base64 of JSON), or undefined when there is none that can be read. */
+export function parsePaymentResponse(headers: Headers): X402PaymentResponse | undefined {
+  const decoded = decodeBase64(headers.get('x-payment-response') ?? '');
+  if (decoded === null) return undefined;
+  try {
+    const value = JSON.parse(decoded) as unknown;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+    const report = value as Record<string, unknown>;
+    return {
+      success: report.success === true,
+      transaction: str(report.transaction),
+      network: str(report.network),
+      payer: str(report.payer),
+      errorReason: str(report.errorReason),
+    };
+  } catch {
+    return undefined;
+  }
 }

@@ -6,17 +6,23 @@ Thank you for your interest in contributing! This guide will help you get starte
 
 ### Prerequisites
 
-- Node.js 18 or later
-- npm or pnpm
+- Node.js 22.12 or later (for the tests; the built server also runs on Node.js 18)
+- npm
 
 ### Building
 
 ```bash
 git clone https://github.com/botwallet-co/mcp.git
 cd mcp
-npm install
+npm ci
 npm run build
 ```
+
+### Dependencies
+
+`npm run build` puts every dependency into `dist/index.cjs`, so people who install the package install nothing else. That is why they are all in `devDependencies`, each with one exact version, and why `npm ci` is used instead of `npm install`. After changing a version, update `package-lock.json` with `npm install --package-lock-only --ignore-scripts`.
+
+`npm run build && npm pack && npm run test:package` installs the result the way `npx` does and starts it. Try that with Node.js 18 too when you change a dependency.
 
 ### Running Tests
 
@@ -56,7 +62,7 @@ Use conventional commit style:
 ## Code Style
 
 - TypeScript strict mode
-- Use Zod for all tool input schemas
+- Use Zod for all tool input schemas, imported from `zod/v3`: agents see the JSON Schema made from them, and the newer Zod API words it differently
 - Define tools with `defineTool` or `apiTool` (`src/tools/define.ts`): results come from `formatResult()` or the error builders, never raw values, and anything a tool throws becomes a structured error
 - Error messages should be actionable — tell the agent what to do, not just what went wrong
 - A payment, withdrawal or paid API call that fails says whether money may have moved (`src/transfers/results.ts`)

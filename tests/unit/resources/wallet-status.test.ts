@@ -6,7 +6,7 @@ import { BotWalletError, NetworkError, UnauthorizedError } from '../../../src/sd
 import type { BotWallet } from '../../../src/sdk/index.js';
 import type { ConfigContext } from '../../../src/types.js';
 
-const CONFIG: ConfigContext = { walletName: undefined, hasConfig: false, hasSeed: false };
+const CONFIG: ConfigContext = { walletName: undefined, hasSeed: false };
 const DEPOSIT = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
 const CLAIM_URL = 'https://app.example.test/claim/0b7c6c1e-0000-4000-8000-000000000001';
 

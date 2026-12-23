@@ -24,6 +24,7 @@ describe('botwallet_x402_discover', () => {
     const out = parseResult(await discover.handler({ query: 'weather' }, ctx));
 
     expect(out.count).toBe(1);
+    expect(out.untrusted.fields).toEqual(['apis[].name', 'apis[].description']);
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe('https://api.example.test/v1/public?action=x402_catalog&query=weather');
     expect((init.headers as Record<string, string>)['User-Agent']).toBe(USER_AGENT);

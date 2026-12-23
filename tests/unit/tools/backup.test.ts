@@ -17,8 +17,10 @@ import { localWallet, OTHER_MNEMONIC, parseResult, TEST_MNEMONIC, toolContext } 
 
 const walletBackup = walletFileTools.find(t => t.name === 'botwallet_wallet_backup')!;
 
-// Backups need no API call
-const makeCtx = (config: Partial<ConfigContext> = {}) => toolContext({}, { ...localWallet('research-bot'), ...config });
+// What the owner's Backup page is told: that the words were shown
+const key1Shown = vi.fn(async () => undefined);
+const sdk = { getApiKey: () => 'key-of-this-session', withApiKey: vi.fn(() => ({ key1Shown })) };
+const makeCtx = (config: Partial<ConfigContext> = {}) => toolContext(sdk, { ...localWallet('research-bot'), ...config });
 
 /** A nonce file as the CLI writes it (json.Marshal of BackupNonce, time.RFC3339). */
 function writeGoNonce(code: string, wallet: string, createdAt: Date) {
@@ -41,7 +43,7 @@ describe('botwallet_wallet_backup', () => {
     const out = parseResult(result);
 
     expect(result.isError).toBeUndefined();
-    expect(out).toMatchObject({ action: 'backup_initiated', wallet: 'research-bot', expires_in: '30 seconds' });
+    expect(out).toMatchObject({ action: 'backup_initiated', wallet: 'research-bot', expires_in: '5 minutes' });
     expect(out.code).toMatch(/^[abcdefghjkmnpqrstuvwxyz23456789]{4}$/);
     expect(out.next_step).toContain(out.code);
     expect(result.content[0].text).not.toContain('abandon');
@@ -63,12 +65,20 @@ describe('botwallet_wallet_backup', () => {
 
     const out = parseResult(await walletBackup.handler({ code }, makeCtx()));
     expect(out).toMatchObject({ wallet: 'research-bot', mnemonic: TEST_MNEMONIC });
+    expect(sdk.withApiKey).toHaveBeenLastCalledWith('key-of-this-session');
+    expect(key1Shown.mock.calls).toEqual([[]]); // no words go along
     expect(fs.existsSync(backupNoncePath())).toBe(false);
 
     const again = await walletBackup.handler({ code }, makeCtx());
     expect(again.isError).toBe(true);
     expect(parseResult(again).code).toBe('BACKUP_ERROR');
     expect(again.content[0].text).not.toContain('abandon');
+  });
+
+  it('reveals the words also when the server does not know key1_shown', async () => {
+    key1Shown.mockRejectedValueOnce(new Error('Unknown action'));
+    const { code } = parseResult(await walletBackup.handler({}, makeCtx()));
+    expect(parseResult(await walletBackup.handler({ code }, makeCtx())).mnemonic).toBe(TEST_MNEMONIC);
   });
 
   it('a wrong code reveals nothing and keeps the pending code', async () => {
@@ -83,7 +93,7 @@ describe('botwallet_wallet_backup', () => {
   });
 
   it('an expired code reveals nothing and is removed', async () => {
-    writeGoNonce('ab2c', 'research-bot', new Date(Date.now() - 31_000));
+    writeGoNonce('ab2c', 'research-bot', new Date(Date.now() - 301_000));
 
     const result = await walletBackup.handler({ code: 'ab2c' }, makeCtx());
     expect(parseResult(result).code).toBe('BACKUP_ERROR');

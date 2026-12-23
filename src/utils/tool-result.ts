@@ -4,18 +4,23 @@
 
 import type { ToolResult } from '../types.js';
 import { BotWalletError } from '../sdk/index.js';
+import { showHiddenCharacters } from './untrusted.js';
+
+function jsonText(data: object): string {
+  return showHiddenCharacters(JSON.stringify(data, null, 2));
+}
 
 /** A successful tool result. */
 export function formatResult(data: object): ToolResult {
   return {
-    content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
+    content: [{ type: 'text', text: jsonText(data) }],
   };
 }
 
 /** A tool error with this JSON payload. */
 export function errorResult(payload: Record<string, unknown>): ToolResult {
   return {
-    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+    content: [{ type: 'text', text: jsonText(payload) }],
     isError: true,
   };
 }

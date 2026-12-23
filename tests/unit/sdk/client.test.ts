@@ -113,7 +113,7 @@ describe('missing or rejected API key', () => {
     expect(error).toBeInstanceOf(UnauthorizedError);
     expect(error.message).toContain('API key');
     expect(error.howToFix).toContain('botwallet_wallet_use');
-    expect(error.howToFix).toContain('do not register a new one');
+    expect(error.howToFix).toContain('First find out whether you already have a wallet');
     expect(`${error.message} ${error.howToFix}`).not.toMatch(/register\(\)|new BotWallet/);
     expect(fetchMock).not.toHaveBeenCalled();
   });

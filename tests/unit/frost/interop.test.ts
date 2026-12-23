@@ -13,13 +13,14 @@ import {
   computeChallenge,
   aggregateSignatures,
 } from '../../../src/frost/core.js';
-import { keyShareFromMnemonic, scalarFromEntropy } from '../../../src/frost/encoding.js';
+import { decodePoint, keyShareFromMnemonic, scalarFromEntropy } from '../../../src/frost/encoding.js';
+import { keyProofChallenge, proveKeyShare } from '../../../src/frost/key-proof.js';
 import { bytesToNumberLE, mod, numberToBytesLE } from '../../../src/frost/scalar.js';
 import { bytesToHex, hexToBytes } from '../../helpers/hex.js';
 import vectors from '../../fixtures/frost-vectors.json' with { type: 'json' };
 
 const { ExtendedPoint } = ed25519;
-const { scalar_from_entropy: entropyVector, key_share_from_mnemonic: mnemonicVector, dkg, signing } = vectors;
+const { scalar_from_entropy: entropyVector, key_share_from_mnemonic: mnemonicVector, dkg, key_proof: keyProof, rejected_points: rejectedPoints, signing } = vectors;
 
 describe('FROST interop with Go', () => {
   it('VECTOR 1: scalarFromEntropy produces identical output', () => {
@@ -44,6 +45,22 @@ describe('FROST interop with Go', () => {
 
     const groupKey = computeGroupKey(hexToBytes(dkg.bot_public), hexToBytes(dkg.server_public));
     expect(bytesToHex(groupKey)).toBe(dkg.group_key);
+  });
+
+  it('the proof of Key 1 is the one Go makes', () => {
+    const r = mod(bytesToNumberLE(hexToBytes(keyProof.nonce_bytes)));
+    const commitment = ExtendedPoint.BASE.multiply(r).toRawBytes();
+    expect(bytesToHex(commitment)).toBe(keyProof.nonce_commitment);
+
+    const share = { secret: hexToBytes(dkg.bot_scalar), public: hexToBytes(dkg.bot_public) };
+    const serverPublic = hexToBytes(dkg.server_public);
+    expect(bytesToHex(keyProofChallenge(keyProof.session_id, share.public, serverPublic, commitment))).toBe(keyProof.challenge);
+    const proof = proveKeyShare(share, keyProof.session_id, serverPublic, { secret: numberToBytesLE(r, 32), commitment });
+    expect(bytesToHex(proof)).toBe(keyProof.proof);
+  });
+
+  it.each(rejectedPoints)('decodePoint refuses $name', ({ point }) => {
+    expect(() => decodePoint(hexToBytes(point))).toThrow();
   });
 
   it('VECTOR 3: Challenge computation', () => {

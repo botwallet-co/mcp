@@ -1,17 +1,28 @@
-import { z } from 'zod';
+import { z } from 'zod/v3';
 import type { ToolDefinition } from '../types.js';
 import { READ_ONLY, CREATES } from '../utils/annotations.js';
 import { AmountSchema, PaginationSchema } from '../utils/schemas.js';
-import { apiTool } from './define.js';
+import { depositAddressWarning, ownAddress } from '../utils/deposit-address.js';
+import { formatResult, toolError } from '../utils/tool-result.js';
+import { apiTool, defineTool } from './define.js';
 
-const getDepositAddress = apiTool({
+const getDepositAddress = defineTool({
   name: 'botwallet_get_deposit_address',
   annotations: READ_ONLY,
   description:
     'Get your USDC deposit address on Solana. Anyone can send USDC to this address to fund your wallet. ' +
-    'Also returns a funding URL for the owner portal.',
+    'Also returns a funding URL for the owner portal. The address is compared with the one stored here when the wallet was ' +
+    'created: if they differ, neither is returned as safe to use.',
   inputSchema: z.object({}),
-  call: sdk => sdk.getDepositAddress(),
+  async run(_args, ctx) {
+    const own = ownAddress(ctx.config);
+    const result = await ctx.sdk.getDepositAddress();
+    const warning = depositAddressWarning(result.deposit_address, own);
+    if (warning) {
+      return toolError('DEPOSIT_ADDRESS_MISMATCH', warning, 'Do not deposit or share an address until this is cleared up.');
+    }
+    return formatResult(result);
+  },
 });
 
 const requestFunds = apiTool({

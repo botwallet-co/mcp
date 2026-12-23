@@ -1,23 +1,44 @@
 import { randomUUID } from 'node:crypto';
-import { z } from 'zod';
+import { z } from 'zod/v3';
 import type { ToolDefinition } from '../types.js';
 import { READ_ONLY, MOVES_MONEY } from '../utils/annotations.js';
 import { formatResult } from '../utils/tool-result.js';
-import { errorMessage, invalidAddressError, noSeedError } from '../utils/errors.js';
-import { AmountSchema } from '../utils/schemas.js';
-import { isNoAnswer } from '../sdk/index.js';
-import { decodeAddress, usdToBaseUnits } from '../solana/index.js';
+import { errorMessage, invalidAddressError, invalidAmountError, noSeedError } from '../utils/errors.js';
 import {
+  AmountSchema,
+  decimalText,
+  ExpectAmountSchema,
+  ExpectFeeSchema,
+  ExpectToSchema,
+  IdempotencyKeySchema,
+} from '../utils/schemas.js';
+import { isNoAnswer } from '../sdk/index.js';
+import { decodeAddress, TransactionCheckError } from '../solana/index.js';
+import {
+  cancelledError,
   completeTransfer,
+  earlierAgreement,
+  keyConflictError,
+  localWalletAddress,
   notSentError,
   outcomeUnknownError,
-  rememberAgreedTransfer,
+  rememberAgreement,
   replayedTransfer,
+  requestMismatchError,
+  unreadableConfigError,
+  wholeCents,
   WITHDRAWAL_FLOW,
+  type AskedTransfer,
   type TransferRef,
 } from '../transfers/index.js';
 import { apiTool, defineTool } from './define.js';
-import { confirmOutcomeUnknownHelp, sentPendingHelp, WITHDRAWAL_FEES } from './descriptions.js';
+import {
+  agreedTransferHelp,
+  confirmOutcomeUnknownHelp,
+  IDEMPOTENCY_HELP,
+  sentPendingHelp,
+  WITHDRAWAL_FEES,
+} from './descriptions.js';
 
 const withdraw = defineTool({
   name: 'botwallet_withdraw',
@@ -28,21 +49,24 @@ const withdraw = defineTool({
     'Approval flow: (1) Send the `approval_url` to your human owner (approving alone does not move the money) and store the `transaction_id`, ' +
     '(2) Poll `botwallet_approval_status` or `botwallet_events` until status is "approved" (approvals expire after 24 hours), ' +
     '(3) Call `botwallet_confirm_withdrawal` with the `transaction_id` to co-sign and send it. ' +
-    'If this call fails or times out, follow its `how_to_fix`: to retry the same request, pass the same `idempotency_key`. ' +
+    `${IDEMPOTENCY_HELP} ` +
+    'If this call fails, follow its `how_to_fix`. ' +
     WITHDRAWAL_FEES,
   inputSchema: z.object({
-    amount: AmountSchema.describe('Amount to withdraw in USD'),
+    amount: AmountSchema.describe('Amount to withdraw in USD, in whole cents'),
     to_address: z.string().min(32).max(44)
       .describe('Solana wallet address to send USDC to'),
     reason: z.string().min(1).max(500)
       .describe('Why you are withdrawing (shown to owner for approval)'),
-    idempotency_key: z.string().optional()
-      .describe('To retry a withdrawal request, pass the idempotency_key from its earlier response, with the same arguments. ' +
-        'If omitted, a new key is made, so the call is a new request.'),
+    idempotency_key: IdempotencyKeySchema.optional()
+      .describe('Names this withdrawal, so a retry with the same key and arguments never makes a second one. Choose it ' +
+        'before the first call and reuse it when you retry. If omitted, a new key is made, so the call is a new request.'),
   }),
   async run(args, ctx) {
     const { amount, to_address, reason, idempotency_key } = args;
     if (!decodeAddress(to_address)) return invalidAddressError();
+    const units = wholeCents(amount);
+    if (units === undefined) return invalidAmountError(amount);
 
     // Key 1 signs the withdrawal once it is approved. Check for it before
     // asking the owner to approve one that could never be sent.
@@ -50,7 +74,16 @@ const withdraw = defineTool({
       return noSeedError('withdraw (FROST signing)', ctx.config.walletName);
     }
 
+    let walletAddress: string | undefined;
+    try {
+      walletAddress = localWalletAddress(ctx.config.walletName);
+    } catch (e) {
+      return unreadableConfigError(e, {}, 'Then call botwallet_withdraw again.');
+    }
+    const asked: AskedTransfer = { kind: 'withdrawal', typed: to_address, recipient: to_address, amount: units };
+
     const idemKey = idempotency_key || randomUUID();
+    if (ctx.signal?.aborted) return cancelledError(ctx, 'withdrawal', undefined, { idempotency_key: idemKey }, false, '');
     // Read as untyped: every field is checked before it is relied on
     let result: Record<string, unknown>;
     try {
@@ -72,9 +105,13 @@ const withdraw = defineTool({
       ? { transaction_id: txId, withdrawal_id: txId, idempotency_key: idemKey }
       : { idempotency_key: idemKey };
 
-    // Same idempotency_key as an earlier call: report what became of that withdrawal
+    // Same idempotency_key as an earlier call: it must be the same withdrawal,
+    // and then the answer is what became of it
+    const earlier = result.idempotent && txId ? earlierAgreement(txId) : undefined;
     if (result.idempotent && txId) {
-      const replay = replayedTransfer(WITHDRAWAL_FLOW, result.status, txId, ref, {
+      const conflict = keyConflictError(WITHDRAWAL_FLOW, asked, result, ref, earlier);
+      if (conflict) return conflict;
+      const replay = replayedTransfer(WITHDRAWAL_FLOW, result.status, ref, {
         to_address: result.to_address,
         amount_usdc: result.amount_usdc,
       });
@@ -82,13 +119,19 @@ const withdraw = defineTool({
     }
 
     // Key 1 later signs only this amount, to this address, for at most the quoted fee
-    const agreedAmount = usdToBaseUnits(amount);
-    if (txId && agreedAmount !== null && agreedAmount > 0n) {
-      rememberAgreedTransfer(txId, {
-        amount: agreedAmount,
-        recipient: to_address,
-        quotedFee: usdToBaseUnits(result.network_fee_usdc) ?? undefined,
-      });
+    let agreed: Awaited<ReturnType<typeof rememberAgreement>>;
+    try {
+      agreed = earlier || (result.idempotent && !result.to_address)
+        ? { record: earlier } // an earlier request this answer says too little about: confirming needs its record
+        : await rememberAgreement(asked, walletAddress, result);
+    } catch (e) {
+      if (e instanceof TransactionCheckError) return requestMismatchError(e, ref, 'botwallet_withdraw');
+      throw e;
+    }
+
+    // Nobody is waiting for the answer any more, so nobody would send the owner the approval link
+    if (ctx.signal?.aborted) {
+      return cancelledError(ctx, 'withdrawal', txId, ref, !result.idempotent, 'botwallet_confirm_withdrawal');
     }
 
     // Awaiting owner approval — return structured response (not an error)
@@ -113,12 +156,14 @@ const withdraw = defineTool({
         confirm_args: { transaction_id: result.withdrawal_id },
         check_tool: 'botwallet_approval_status',
         check_args: { approval_id: result.approval_id },
+        agreement_note: agreed.agreement_note,
       });
     }
 
-    // Approved (or pre-approved): confirm -> check -> FROST sign -> submit
-    if ((result.status === 'approved' || result.status === 'pre_approved') && txId) {
-      return await completeTransfer(ctx, WITHDRAWAL_FLOW, txId, ref);
+    // Approved since an earlier call with this key, or prepared then and never
+    // sent: confirm -> check -> FROST sign -> submit
+    if (txId && (result.status === 'approved' || result.status === 'pre_approved' || result.status === 'pending')) {
+      return await completeTransfer(ctx, WITHDRAWAL_FLOW, txId, ref, { agreed: agreed.record });
     }
 
     return notSentError(new Error(
@@ -132,14 +177,15 @@ const confirmWithdrawal = defineTool({
   annotations: MOVES_MONEY,
   description:
     'Complete a withdrawal that was previously approved by the owner. ' +
-    'Performs FROST threshold signing to authorize the on-chain transaction, after checking that it sends ' +
-    'the approved amount to the approved address plus at most the quoted fee. The amount and address are checked ' +
-    'against what the agent asked for only if this MCP server started the withdrawal and has not restarted since; ' +
-    'otherwise against the ones Botwallet recorded, with the fee still capped. ' +
+    'Performs FROST threshold signing to authorize the on-chain transaction. ' +
+    `${agreedTransferHelp('botwallet_withdraw', '`expect_to` and `expect_amount`')} ` +
     `${confirmOutcomeUnknownHelp('withdrawal', 'botwallet_get_withdrawal')} ` +
     sentPendingHelp('withdrawal', 'do not request it again'),
   inputSchema: z.object({
     transaction_id: z.string().describe('Transaction ID from the withdrawal or approval event'),
+    expect_to: ExpectToSchema,
+    expect_amount: ExpectAmountSchema,
+    expect_fee: ExpectFeeSchema,
   }),
   async run(args, ctx) {
     if (!ctx.config.hasSeed || !ctx.config.walletName) {
@@ -150,6 +196,8 @@ const confirmWithdrawal = defineTool({
     return await completeTransfer(ctx, WITHDRAWAL_FLOW, transaction_id, {
       transaction_id,
       withdrawal_id: transaction_id,
+    }, {
+      stated: { to: args.expect_to, amount: decimalText(args.expect_amount), fee: decimalText(args.expect_fee) },
     });
   },
 });

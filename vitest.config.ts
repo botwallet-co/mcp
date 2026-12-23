@@ -8,6 +8,7 @@ export default defineConfig(({ mode }) => {
   return {
     test: {
       testTimeout: 30000,
+      hookTimeout: 30000, // the key setup takes over 10 s on a busy computer
       exclude: e2e ? configDefaults.exclude : [...configDefaults.exclude, 'tests/e2e/**'],
     },
   };

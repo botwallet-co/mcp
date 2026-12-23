@@ -9,13 +9,13 @@ import { base58 } from '@scure/base';
 import {
   aggregateSignatures,
   computeGroupKey,
-  generateKeyShare,
   generateNonce,
   keyShareFromMnemonic,
   partialSign,
   verifyPartialSig,
 } from '../../src/frost/index.js';
 import type { SigningNonce } from '../../src/frost/types.js';
+import { generateKeyShare } from './key-share.js';
 
 const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
 const unb64 = (text: string) => Uint8Array.from(Buffer.from(text, 'base64'));

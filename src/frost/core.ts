@@ -11,22 +11,9 @@ import { ed25519 } from '@noble/curves/ed25519';
 import { sha512 } from '@noble/hashes/sha2';
 import { randomBytes } from '@noble/hashes/utils';
 import { bytesToNumberLE, mod, numberToBytesLE, reduceScalar64 } from './scalar.js';
-import type { KeyShare, SigningNonce, PartialSignResult } from './types.js';
+import type { SigningNonce, PartialSignResult } from './types.js';
 
 const { ExtendedPoint } = ed25519;
-
-/**
- * Generate a new random FROST key share.
- *
- * SECURITY: The returned secret is the most sensitive value in the system.
- * Save to disk immediately, NEVER log or transmit.
- */
-export function generateKeyShare(): KeyShare {
-  const randBytes = randomBytes(64);
-  const secret = reduceScalar64(randBytes);
-  const pub = ExtendedPoint.BASE.multiply(bytesToNumberLE(secret)).toRawBytes();
-  return { secret, public: pub };
-}
 
 /**
  * Compute the combined FROST group public key: A = A1 + A2.

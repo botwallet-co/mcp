@@ -67,13 +67,19 @@ export function keyShareFromMnemonic(mnemonic: string): KeyShare {
 }
 
 /**
- * Decode a 32-byte compressed Ed25519 point. Validates it's on the curve.
+ * Check a 32-byte compressed Ed25519 point received from the other party (its
+ * public share, its nonce commitment or the group key) and return it. Every
+ * honest one is a multiple of G, so anything else throws: bytes that are no
+ * point, a non-canonical encoding, a point of small order (the identity
+ * included) and one with a small-order part. Same rules as the CLI's DecodePoint.
  */
 export function decodePoint(bytes: Uint8Array): Uint8Array {
   if (bytes.length !== 32) {
     throw new Error(`frost: point must be 32 bytes, got ${bytes.length}`);
   }
-  // Validate by parsing — throws if invalid
-  ExtendedPoint.fromHex(bytes);
+  // Parsing throws on bytes that are no point and on non-canonical encodings
+  const point = ExtendedPoint.fromHex(bytes);
+  if (point.isSmallOrder()) throw new Error('frost: point has small order');
+  if (!point.isTorsionFree()) throw new Error('frost: point is not in the prime-order subgroup');
   return bytes;
 }

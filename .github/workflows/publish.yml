@@ -6,11 +6,14 @@
 # v<version>; that tag triggers this workflow, which publishes via npm trusted
 # publishing (OIDC) — no npm token anywhere. The trusted publisher is configured on
 # npmjs.com → @botwallet/mcp → Settings → Trusted Publisher (repo botwallet-co/mcp,
-# workflow publish.yml, "Allow npm publish" ticked).
+# workflow publish.yml, environment npm, "Allow npm publish" ticked).
 #
-# The build runs without publish rights: its dependencies are installed fresh, so
-# only the publish job gets the OIDC token, and it publishes the tarball the build
-# job made without installing anything.
+# The build installs exactly what package-lock.json names, without install scripts,
+# and bundles it into dist/index.cjs, so the tarball is all a user installs. It runs
+# without publish rights: only the publish job gets the OIDC token, and it publishes
+# the tarball the build job made without installing anything. It runs in the
+# environment "npm", so it waits for that environment's reviewers (Settings →
+# Environments).
 # =============================================================================
 name: Publish to npm
 
@@ -33,15 +36,15 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
-      - run: npm install
+      - run: npm ci --ignore-scripts
 
       - name: Verify tag matches package.json version
         id: version
@@ -56,7 +59,13 @@ jobs:
       - run: npm test
       - run: npm pack
 
-      - uses: actions/upload-artifact@v4
+      # Installed the way npx does it, on the oldest Node the package supports
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 18
+      - run: npm run test:package
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package
           path: botwallet-mcp-*.tgz
@@ -66,17 +75,18 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    environment: npm
     permissions:
       contents: read
       id-token: write # npm trusted publishing (OIDC)
     env:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: package
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org

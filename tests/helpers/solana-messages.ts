@@ -157,35 +157,3 @@ export function buildServerTransfer(p: ServerTransferParams): Uint8Array {
 
   return compileMessage(keys, instructions, { header: [2, 0, numReadonlyUnsigned] });
 }
-
-export interface X402Fees {
-  /** amount_usdc in base units: the price rounded up to a whole cent. */
-  reportedPrice: bigint;
-  /** fee_usdc in base units, as x402_prepare and x402_confirm report it (whole cents). */
-  quoted: bigint;
-  /** The fee transfer x402_confirm built before Oct 2026 (metadata.fee_base_units); it now sends `quoted`. */
-  transfer: bigint;
-}
-
-/**
- * The fees x402_prepare works out for an API price in base units: the quote
- * comes from calculatePlatformFee on the price in cents. Servers before Oct
- * 2026 built the fee transfer from Math.ceil(base units * fee rate), with no
- * minimum and no account setup fee.
- */
-export function serverX402Fees(
-  price: bigint,
-  feeBps: number,
-  opts: { minFeeCents?: number; recipientNeedsAccount?: boolean } = {},
-): X402Fees {
-  const amountBaseUnits = Number(price);
-  const amountCents = Math.ceil(amountBaseUnits / 10_000);
-  const platformFee = Math.max(Math.round(amountCents * feeBps / 10000), opts.minFeeCents ?? 1);
-  const ataFee = opts.recipientNeedsAccount ? 25 : 0;
-  const feeRate = feeBps / 10000;
-  return {
-    reportedPrice: BigInt(amountCents) * 10_000n,
-    quoted: BigInt(platformFee + ataFee) * 10_000n,
-    transfer: BigInt(Math.ceil(amountBaseUnits * feeRate)),
-  };
-}

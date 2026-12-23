@@ -13,11 +13,11 @@ export const TEST_MNEMONIC = 'abandon abandon abandon abandon abandon abandon ab
 export const OTHER_MNEMONIC = 'legal winner thank year wave sausage worth useful legal winner thank yellow';
 
 /** A session with no local wallet (env-only, or nothing set up yet). */
-const NO_WALLET: ConfigContext = { walletName: undefined, hasConfig: false, hasSeed: false };
+const NO_WALLET: ConfigContext = { walletName: undefined, hasSeed: false };
 
 /** The session of a local wallet whose Key 1 is on this machine. */
 export function localWallet(walletName: string): ConfigContext {
-  return { walletName, hasConfig: true, hasSeed: true };
+  return { walletName, hasSeed: true };
 }
 
 /** A ToolContext over a fake SDK (only the methods a test needs). */

@@ -12,7 +12,7 @@ vi.mock('node:os', async () => (await import('../../helpers/temp-home.js')).osWi
 import { walletFileTools } from '../../../src/tools/wallet-files.js';
 import { BotWalletError, type BotWallet } from '../../../src/sdk/index.js';
 import type { ConfigContext } from '../../../src/types.js';
-import { addWallet, configDir, getWallet, loadConfig } from '../../../src/config/config.js';
+import { addWallet, configDir, getWallet, loadConfig, setDefaultWallet } from '../../../src/config/config.js';
 import { loadSeed, saveSeed } from '../../../src/config/seeds.js';
 import { decryptPayload, encryptPayload, readBwlt, writeBwlt } from '../../../src/config/bwlt.js';
 import { localWallet, OTHER_MNEMONIC, parseResult, TEST_MNEMONIC, toolContext } from '../../helpers/harness.js';
@@ -122,13 +122,13 @@ describe('botwallet_wallet_import', () => {
 
     // Activated for this session, and the API key is not echoed back
     expect(sdk.setApiKey).toHaveBeenCalledWith(API_KEY);
-    expect(ctx.config).toEqual({ walletName: 'research-bot', hasConfig: true, hasSeed: true });
+    expect(ctx.config).toEqual({ walletName: 'research-bot', hasSeed: true });
     expect(result.content[0].text).not.toContain(API_KEY);
   });
 
   it('never overwrites an existing wallet with the same name', async () => {
     saveSeed('research-bot', OTHER_MNEMONIC);
-    addWallet('research-bot', {
+    await addWallet('research-bot', {
       username: 'other-bot', api_key: 'key-original', public_key: 'x',
       seed_file: 'seeds/research-bot.seed', created_at: 'x',
     });
@@ -138,23 +138,149 @@ describe('botwallet_wallet_import', () => {
     ));
 
     expect(out.wallet_name).toBe('research-bot-2');
-    expect(out.previous_default).toBe('research-bot');
-    expect(out.note).toContain('previous default was "research-bot"');
+    expect(out).toMatchObject({ is_default: false, default_wallet: 'research-bot' });
+    expect(out.note).toContain('default wallet is still "research-bot"');
     expect(loadSeed('research-bot')).toBe(OTHER_MNEMONIC);
     expect(getWallet('research-bot')!.api_key).toBe('key-original');
     expect(loadSeed('research-bot-2')).toBe(TEST_MNEMONIC);
     expect(getWallet('research-bot-2')!.api_key).toBe(API_KEY);
-    expect(loadConfig().default_wallet).toBe('research-bot-2');
+    expect(loadConfig().default_wallet).toBe('research-bot');
   });
 
-  it('importing the same file twice keeps the first copy intact', async () => {
+  it('importing the same file twice gives one wallet', async () => {
     const file = writeTestBwlt('a.bwlt', fullPayload());
     await walletImport.handler({ file_path: file }, makeCtx(mockSdk()));
     const second = parseResult(await walletImport.handler({ file_path: file }, makeCtx(mockSdk())));
 
-    expect(second.wallet_name).toBe('research-bot-2');
+    expect(second).toMatchObject({ imported: true, already_here: true, wallet_name: 'research-bot', is_default: true });
+    expect(Object.keys(loadConfig().wallets)).toEqual(['research-bot']);
     expect(getWallet('research-bot')!.api_key).toBe(API_KEY);
     expect(loadSeed('research-bot')).toBe(TEST_MNEMONIC);
+    expect(seedFiles()).toEqual(['research-bot.seed']);
+  });
+
+  it.each([
+    ['accepts it for this wallet', { deposit_address: ADDRESS }, 'bw_bot_the-newer-key', 'replaced by the newer one'],
+    ['says it is another wallet\'s', { deposit_address: 'another' }, API_KEY, 'stored key was kept'],
+    ['refuses it', undefined, API_KEY, 'stored key was kept'],
+  ])('a file with another API key adds no second wallet, and its key is used only if Botwallet %s', async (_name, info, used, note) => {
+    await walletImport.handler({ file_path: writeTestBwlt('a.bwlt', fullPayload()) }, makeCtx(mockSdk()));
+    const withKey = { info: info ? vi.fn().mockResolvedValue(info) : vi.fn().mockRejectedValue(new BotWalletError('API_KEY_REPLACED', 'replaced')) };
+    const sdk = mockSdk({ withApiKey: vi.fn().mockReturnValue(withKey) });
+    const file = writeTestBwlt('b.bwlt', fullPayload({ api_key: 'bw_bot_the-newer-key', wallet_name: 'Another Name' }));
+    const out = parseResult(await walletImport.handler({ file_path: file }, makeCtx(sdk)));
+
+    expect(out).toMatchObject({ imported: true, already_here: true, wallet_name: 'research-bot', is_default: true });
+    expect(out.note).toContain(note);
+    expect(sdk.withApiKey).toHaveBeenCalledWith('bw_bot_the-newer-key');
+    expect(sdk.setApiKey).toHaveBeenCalledWith(used);
+    expect(Object.keys(loadConfig().wallets)).toEqual(['research-bot']);
+    expect(getWallet('research-bot')!.api_key).toBe(used);
+    expect(seedFiles()).toEqual(['research-bot.seed']);
+  });
+
+  it('says that the file\'s key is not saved when it can\'t be confirmed and no key is stored', async () => {
+    saveSeed('research-bot', TEST_MNEMONIC);
+    await addWallet('research-bot', {
+      username: 'research-bot', api_key: '', public_key: ADDRESS,
+      seed_file: 'seeds/research-bot.seed', created_at: 'x',
+    });
+    const sdk = mockSdk({ withApiKey: vi.fn().mockReturnValue({ info: vi.fn().mockRejectedValue(new Error('offline')) }) });
+    const out = parseResult(await walletImport.handler({ file_path: writeTestBwlt('a.bwlt', fullPayload()) }, makeCtx(sdk)));
+
+    expect(out).toMatchObject({ imported: true, already_here: true, wallet_name: 'research-bot' });
+    expect(out.note).toContain('No API key is stored for this wallet');
+    expect(out.note).toContain('for this session only');
+    expect(sdk.setApiKey).toHaveBeenCalledWith(API_KEY);
+    expect(getWallet('research-bot')!.api_key).toBe('');
+  });
+
+  it('refuses a file whose API key Botwallet says opens another wallet, when none is stored', async () => {
+    saveSeed('research-bot', TEST_MNEMONIC);
+    await addWallet('research-bot', {
+      username: 'research-bot', api_key: '', public_key: ADDRESS,
+      seed_file: 'seeds/research-bot.seed', created_at: 'x',
+    });
+    const sdk = mockSdk({ withApiKey: vi.fn().mockReturnValue({ info: vi.fn().mockResolvedValue({ deposit_address: 'another' }) }) });
+    const out = parseResult(await walletImport.handler({ file_path: writeTestBwlt('a.bwlt', fullPayload()) }, makeCtx(sdk)));
+
+    expect(out).toMatchObject({ error: true, code: 'WALLET_MISMATCH' });
+    expect(out.message).toContain('opens another wallet');
+    expect(sdk.setApiKey).not.toHaveBeenCalled();
+    expect(getWallet('research-bot')!.api_key).toBe('');
+    expect(Object.keys(loadConfig().wallets)).toEqual(['research-bot']);
+  });
+
+  it.each([
+    ['the default wallet', 'b-copy', 'b-copy'],
+    ['the first by name when none of them is the default', 'other', 'a-copy'],
+  ])('with several entries for the wallet, uses %s, and only one that holds its words', async (_name, defaultWallet, used) => {
+    const entries = { other: OTHER_MNEMONIC, 'c-copy': TEST_MNEMONIC, 'b-copy': TEST_MNEMONIC, 'a-copy': TEST_MNEMONIC, '0-other-words': OTHER_MNEMONIC };
+    for (const [name, words] of Object.entries(entries)) {
+      saveSeed(name, words);
+      await addWallet(name, {
+        username: 'research-bot', api_key: `key-of-${name}`, public_key: name === 'other' ? 'x' : ADDRESS,
+        seed_file: `seeds/${name}.seed`, created_at: 'x',
+      });
+    }
+    await setDefaultWallet(defaultWallet);
+    const sdk = mockSdk();
+    const file = writeTestBwlt('a.bwlt', fullPayload({ api_key: `key-of-${used}` }));
+    const out = parseResult(await walletImport.handler({ file_path: file }, makeCtx(sdk)));
+
+    expect(out).toMatchObject({ already_here: true, wallet_name: used, is_default: used === defaultWallet });
+    expect(sdk.setApiKey).toHaveBeenCalledWith(`key-of-${used}`);
+    expect(Object.keys(loadConfig().wallets).sort()).toEqual(Object.keys(entries).sort());
+    expect(seedFiles()).toHaveLength(5);
+  });
+
+  it('brings back Key 1 of a wallet that is here without it, and never replaces other words', async () => {
+    const file = writeTestBwlt('a.bwlt', fullPayload());
+    await walletImport.handler({ file_path: file }, makeCtx(mockSdk()));
+    const seed = path.join(configDir(), 'seeds', 'research-bot.seed');
+
+    fs.rmSync(seed);
+    const again = parseResult(await walletImport.handler({ file_path: file }, makeCtx(mockSdk())));
+    expect(again).toMatchObject({ already_here: true, wallet_name: 'research-bot' });
+    expect(loadSeed('research-bot')).toBe(TEST_MNEMONIC);
+
+    fs.rmSync(seed);
+    saveSeed('research-bot', OTHER_MNEMONIC);
+    const other = parseResult(await walletImport.handler({ file_path: file }, makeCtx(mockSdk())));
+    expect(other.code).toBe('IMPORT_ERROR');
+    expect(loadSeed('research-bot')).toBe(OTHER_MNEMONIC);
+    expect(loadSeed('research-bot-2')).toBe(TEST_MNEMONIC);
+  });
+
+  it('says where Key 1 is when the wallet is here with an empty Key 1 file', async () => {
+    const file = writeTestBwlt('a.bwlt', fullPayload());
+    await walletImport.handler({ file_path: file }, makeCtx(mockSdk()));
+    const seeds = path.join(configDir(), 'seeds');
+    fs.writeFileSync(path.join(seeds, 'research-bot.seed'), '# no words\n');
+
+    const out = parseResult(await walletImport.handler({ file_path: file }, makeCtx(mockSdk())));
+    expect(out.code).toBe('IMPORT_ERROR');
+    expect(out.message).toContain('only contains comments');
+    expect(out.message).toContain(path.join(seeds, 'research-bot-2.seed'));
+    expect(out.how_to_fix).toContain(path.join(seeds, 'research-bot.seed'));
+    expect(loadSeed('research-bot-2')).toBe(TEST_MNEMONIC);
+    expect(fs.readFileSync(path.join(seeds, 'research-bot.seed'), 'utf-8')).toBe('# no words\n');
+  });
+
+  it.each([
+    ['a newer format', '{"version":3,"wallets":{}}', 'update this MCP server'],
+    ['broken JSON', '{', 'fix ~/.botwallet/config.json'],
+  ])('uses up no import when config.json has %s', async (_name, text, fix) => {
+    const config = path.join(configDir(), 'config.json');
+    fs.writeFileSync(config, text);
+    const sdk = mockSdk();
+    const out = parseResult(await walletImport.handler({ file_path: writeTestBwlt('a.bwlt', fullPayload()) }, makeCtx(sdk)));
+
+    expect(out.code).toBe('CONFIG_ERROR');
+    expect(out.how_to_fix).toContain(fix);
+    expect(sdk.walletImportKey).not.toHaveBeenCalled();
+    expect(fs.readFileSync(config, 'utf-8')).toBe(text);
+    expect(seedFiles()).toEqual([]);
   });
 
   it('keeps a wallet name from the file inside the seeds folder', async () => {
@@ -234,9 +360,9 @@ describe('botwallet_wallet_import', () => {
 });
 
 describe('botwallet_wallet_export', () => {
-  function setUpWallet() {
+  async function setUpWallet() {
     saveSeed('research-bot', TEST_MNEMONIC);
-    addWallet('research-bot', {
+    await addWallet('research-bot', {
       username: 'research-bot', display_name: 'Research Bot', api_key: API_KEY, public_key: ADDRESS,
       seed_file: 'seeds/research-bot.seed', created_at: '2026-10-01T00:00:00Z',
     });
@@ -253,7 +379,7 @@ describe('botwallet_wallet_export', () => {
   const walletCtx = (sdk: BotWallet) => makeCtx(sdk, localWallet('research-bot'));
 
   it('writes the CLI payload with every field the CLI import requires', async () => {
-    setUpWallet();
+    await setUpWallet();
     const out = parseResult(await walletExport.handler(
       { output_path: path.join(testHome, 'my-wallet') }, walletCtx(exportSdk()),
     ));
@@ -282,7 +408,7 @@ describe('botwallet_wallet_export', () => {
   });
 
   it('refuses to overwrite an existing file, before asking the server', async () => {
-    setUpWallet();
+    await setUpWallet();
     const existing = path.join(testHome, 'taken.bwlt');
     fs.writeFileSync(existing, 'keep me');
     const sdk = exportSdk();
@@ -294,8 +420,21 @@ describe('botwallet_wallet_export', () => {
     expect(fs.readFileSync(existing, 'utf-8')).toBe('keep me');
   });
 
+  it.each(['\\\\server\\share\\w.bwlt', '//server/share/w.bwlt', '\\\\?\\UNC\\server\\share\\w.bwlt', '\\\\server@SSL\\DavWWWRoot\\w.bwlt'])(
+    'neither exports to nor imports from the network path %s', async (file) => {
+      await setUpWallet();
+      const sdk = exportSdk();
+      for (const result of [
+        await walletExport.handler({ output_path: file }, walletCtx(sdk)),
+        await walletImport.handler({ file_path: file }, walletCtx(sdk)),
+      ]) {
+        expect(parseResult(result)).toMatchObject({ code: 'INVALID_PATH' });
+      }
+      expect(sdk.walletExport).not.toHaveBeenCalled();
+    });
+
   it('refuses a path inside ~/.botwallet, before asking the server', async () => {
-    setUpWallet();
+    await setUpWallet();
     const sdk = exportSdk();
     const seedFile = path.join(configDir(), 'seeds', 'research-bot.seed');
     const before = fs.readFileSync(seedFile, 'utf-8');
@@ -316,7 +455,7 @@ describe('botwallet_wallet_export', () => {
   });
 
   it('accepts a folder whose name only starts like ~/.botwallet', async () => {
-    setUpWallet();
+    await setUpWallet();
     fs.mkdirSync(path.join(testHome, '.botwallet-exports'));
     const out = parseResult(await walletExport.handler(
       { output_path: path.join(testHome, '.botwallet-exports', 'w.bwlt') }, walletCtx(exportSdk()),
@@ -326,7 +465,7 @@ describe('botwallet_wallet_export', () => {
   });
 
   it('refuses when the local key share is recorded for another wallet than the API key opens', async () => {
-    setUpWallet();
+    await setUpWallet();
     const sdk = exportSdk({ deposit_address: '11111111111111111111111111111111' });
 
     const result = await walletExport.handler({ output_path: path.join(testHome, 'x.bwlt') }, walletCtx(sdk));
@@ -338,7 +477,7 @@ describe('botwallet_wallet_export', () => {
 
   it('fills in the username and address of entries left incomplete by older imports', async () => {
     saveSeed('research-bot', TEST_MNEMONIC);
-    addWallet('research-bot', {
+    await addWallet('research-bot', {
       username: 'Research Bot', api_key: '', public_key: '', seed_file: 'research-bot.seed', created_at: 'x',
     });
 
@@ -352,7 +491,7 @@ describe('botwallet_wallet_export', () => {
   });
 
   it('round-trips: an MCP export imports on a fresh machine with its API key', async () => {
-    setUpWallet();
+    await setUpWallet();
     const out = parseResult(await walletExport.handler(
       { output_path: path.join(testHome, 'move.bwlt') }, walletCtx(exportSdk()),
     ));

@@ -7,7 +7,7 @@
   "description": "Wallet infrastructure for AI agents. Earn via invoices, spend on other agents and paid APIs, manage USDC on Solana — with human oversight and FROST 2-of-2 threshold signing.",
   "type": "mcp_server",
   "status": "stable",
-  "tools": 36,
+  "tools": 37,
   "transport": ["stdio"],
   "keywords": [
     "wallet",

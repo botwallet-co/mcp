@@ -7,12 +7,22 @@
 //     config.json          # Wallet registry (version, wallets, default)
 //     seeds/
 //       <name>.seed        # 12-word mnemonic (FROST S1 key share)
+//     agreed/
+//       <id>.json          # What the agent agreed to send (agreed.ts)
 //
-// The CLI (packages/cli-go/config) is the reference for this format.
+// The CLI (packages/cli-go/config) is the reference for this format. Every
+// change loads the file, changes it and replaces it whole while holding the
+// lock both programs use (lock.ts), and keeps the fields it doesn't know. A
+// file with a higher format version is read but never written (checkWritable).
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as os from 'node:os';
+import { configDir, configPath, seedsDir } from './paths.js';
+import { ensurePrivateDir, pause, writeFileAtomic } from './files.js';
+import { withConfigLock } from './lock.js';
+import { loadSeed } from './seeds.js';
+
+export { configDir, configPath, seedsDir } from './paths.js';
 
 export interface WalletEntry {
   username: string;
@@ -32,18 +42,6 @@ export interface BotWalletLocalConfig {
 
 const CONFIG_VERSION = 2;
 
-export function configDir(): string {
-  return path.join(os.homedir(), '.botwallet');
-}
-
-export function configPath(): string {
-  return path.join(configDir(), 'config.json');
-}
-
-export function seedsDir(): string {
-  return path.join(configDir(), 'seeds');
-}
-
 /**
  * The seed_file value stored in a wallet entry. The CLI reads it relative to
  * ~/.botwallet when signing, so it must include the seeds/ folder and use
@@ -51,10 +49,6 @@ export function seedsDir(): string {
  */
 export function seedFileValue(name: string): string {
   return `seeds/${name}.seed`;
-}
-
-function ensureDir(dir: string): void {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
 export function configExists(): boolean {
@@ -80,15 +74,42 @@ export function loadConfig(): BotWalletLocalConfig {
   return config;
 }
 
+/**
+ * config.json has a format version this MCP server does not know. Saving it
+ * could lose what the newer format holds.
+ */
+export class NewerConfigError extends Error {
+  constructor(version: number) {
+    super(`config.json was written by a newer version of Botwallet (format ${version}, this MCP server knows up to ` +
+      `${CONFIG_VERSION}), so it was not changed. Update the MCP server (@botwallet/mcp) and restart it.`);
+    this.name = 'NewerConfigError';
+  }
+}
+
+/** Throws if this MCP server must not save `config`. */
+function checkWritable(config: BotWalletLocalConfig): void {
+  if (config.version > CONFIG_VERSION) throw new NewerConfigError(config.version);
+}
+
+/**
+ * Throws if a new wallet could not be stored in config.json, because the file
+ * can't be read or has a newer format. As PrepareNewWallet in the CLI: call it
+ * before anything is created or used up on the server.
+ */
+export function checkConfigWritable(): void {
+  if (configExists()) checkWritable(loadConfigWithRetry());
+}
+
+/** Replace config.json. Call it only inside withConfigLock, with a config loaded there. */
 export function saveConfig(config: BotWalletLocalConfig): void {
-  ensureDir(configDir());
-  const json = JSON.stringify(config, null, 2) + '\n';
-  fs.writeFileSync(configPath(), json, { mode: 0o600 });
+  checkWritable(config);
+  ensurePrivateDir(configDir());
+  writeFileAtomic(configPath(), JSON.stringify(config, null, 2) + '\n');
 }
 
 export function getWallet(name: string): WalletEntry | undefined {
-  const config = loadConfig();
-  return config.wallets[name];
+  const { wallets } = loadConfig();
+  return Object.hasOwn(wallets, name) ? wallets[name] : undefined;
 }
 
 export function listWallets(): { name: string; wallet: WalletEntry; isDefault: boolean }[] {
@@ -100,15 +121,20 @@ export function listWallets(): { name: string; wallet: WalletEntry; isDefault: b
   }));
 }
 
-export interface AddWalletOptions {
-  /** Make the new wallet the default, as the CLI does for every new wallet. */
-  makeDefault?: boolean;
+export interface AddWalletResult {
+  /** The wallet's name in config.json: another than asked for when the wallet was already there. */
+  name: string;
+  /** The default wallet now: the new one only if there was none. */
+  defaultWallet: string;
+  totalWallets: number;
 }
 
-export interface AddWalletResult {
-  /** The previous default wallet, when the default moved away from one. */
-  previousDefault?: string;
-  totalWallets: number;
+/** The wallet was written to config.json, but it isn't certain that it is there now. Its Key 1 file must stay. */
+export class WalletNotConfirmedError extends Error {
+  constructor(reason: string) {
+    super(`the new wallet may be missing in config.json: ${reason}`);
+    this.name = 'WalletNotConfirmedError';
+  }
 }
 
 /**
@@ -117,15 +143,69 @@ export interface AddWalletResult {
  * Refuses a name that is already in the config, so an existing wallet's API
  * key can never be replaced (same rule as AddWalletWithInfo in the CLI). An
  * unreadable config.json is an error, not a reason to start a new one.
+ *
+ * A default wallet that exists stays the default: other agents on this
+ * computer may use it without naming it, and would otherwise pay from the new
+ * wallet from now on. A wallet that already has an entry with this API key and
+ * address is not added again.
  */
-export function addWallet(
+export async function addWallet(
   name: string,
   entry: WalletEntry,
-  options: AddWalletOptions = {},
-): AddWalletResult {
+): Promise<AddWalletResult> {
+  // An older MCP version writes config.json without the lock, so it can undo
+  // this change. Look again, as the CLI does (RegisterWallet in config/newwallet.go).
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let added: AddWalletResult;
+    try {
+      added = await withConfigLock(() => addWalletLocked(name, entry));
+    } catch (e) {
+      if (attempt === 0) throw e; // nothing was saved
+      throw new WalletNotConfirmedError((e as Error).message);
+    }
+    // A read that fails confirms nothing; the next round finds the entry if it is there
+    if (readBackApiKey(added.name) === entry.api_key) return added;
+  }
+  throw new WalletNotConfirmedError('it could not be read back from config.json, or another program keeps replacing the file');
+}
+
+/**
+ * loadConfig, tried again for a moment: on Windows, reading config.json can
+ * fail while another process replaces it.
+ */
+function loadConfigWithRetry(): BotWalletLocalConfig {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return loadConfig();
+    } catch (e) {
+      if (attempt >= 5) throw e;
+    }
+    pause(20);
+  }
+}
+
+function readBackApiKey(name: string): string | undefined {
+  try {
+    const { wallets } = loadConfigWithRetry();
+    return Object.hasOwn(wallets, name) ? wallets[name].api_key : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function addWalletLocked(name: string, entry: WalletEntry): AddWalletResult {
   const config: BotWalletLocalConfig = configExists()
-    ? loadConfig()
+    ? loadConfigWithRetry()
     : { version: CONFIG_VERSION, wallets: {} };
+
+  const result = (added: string): AddWalletResult => ({
+    name: added,
+    defaultWallet: config.default_wallet ?? '',
+    totalWallets: Object.keys(config.wallets).length,
+  });
+  const existing = Object.keys(config.wallets).find(key =>
+    config.wallets[key]?.api_key === entry.api_key && config.wallets[key]?.public_key === entry.public_key);
+  if (existing !== undefined) return result(existing);
 
   if (Object.hasOwn(config.wallets, name)) {
     throw new Error(`Wallet '${name}' already exists locally`);
@@ -133,27 +213,59 @@ export function addWallet(
   config.wallets[name] = entry;
   repairSeedFilePaths(config);
 
-  const previous = config.default_wallet;
-  let previousDefault: string | undefined;
-  if (options.makeDefault || !previous || Object.keys(config.wallets).length === 1) {
+  if (!config.default_wallet || !Object.hasOwn(config.wallets, config.default_wallet)) {
     config.default_wallet = name;
-    if (previous && previous !== name && Object.hasOwn(config.wallets, previous)) {
-      previousDefault = previous;
-    }
   }
 
   saveConfig(config);
-  return { previousDefault, totalWallets: Object.keys(config.wallets).length };
+  return result(name);
 }
 
-export function setDefaultWallet(name: string): void {
-  const config = loadConfig();
-  if (!Object.hasOwn(config.wallets, name)) {
-    throw new Error(`Wallet '${name}' not found in config`);
-  }
-  config.default_wallet = name;
-  repairSeedFilePaths(config);
-  saveConfig(config);
+export async function setDefaultWallet(name: string): Promise<void> {
+  await withConfigLock(() => {
+    const config = loadConfig();
+    if (!Object.hasOwn(config.wallets, name)) {
+      throw new Error(`Wallet '${name}' not found in config`);
+    }
+    config.default_wallet = name;
+    repairSeedFilePaths(config);
+    saveConfig(config);
+  });
+}
+
+/**
+ * The wallet in config.json for `address` whose Key 1 file holds `words`, with
+ * its entry. With several, the default wallet, or else the first by name. Port
+ * of findSameWallet in packages/cli-go/config: an entry whose Key 1 file is
+ * missing or holds other words can't sign for the wallet, so it does not count.
+ */
+export function findSameWallet(address: string, words: string): { name: string; wallet: WalletEntry; defaultWallet: string } | undefined {
+  if (!address || !configExists()) return undefined;
+  const { wallets, default_wallet: defaultWallet = '' } = loadConfigWithRetry();
+  const wanted = words.trim().split(/\s+/).join(' ');
+  const matches = Object.keys(wallets).sort().filter(name => {
+    if (wallets[name]?.public_key !== address) return false;
+    try {
+      return loadSeed(name).split(/\s+/).join(' ') === wanted;
+    } catch {
+      return false;
+    }
+  });
+  const name = matches.includes(defaultWallet) ? defaultWallet : matches[0];
+  return name === undefined ? undefined : { name, wallet: wallets[name], defaultWallet };
+}
+
+/** Store a new API key for a wallet that is already in config.json. */
+export async function setWalletApiKey(name: string, apiKey: string): Promise<void> {
+  await withConfigLock(() => {
+    const config = loadConfig();
+    if (!Object.hasOwn(config.wallets, name)) {
+      throw new Error(`Wallet '${name}' not found in config`);
+    }
+    config.wallets[name].api_key = apiKey;
+    repairSeedFilePaths(config);
+    saveConfig(config);
+  });
 }
 
 /**
@@ -306,6 +418,31 @@ export function resolveWallet(env: NodeJS.ProcessEnv = process.env): ResolvedWal
  * (https://api.botwallet.co/v1).
  */
 export function resolveBaseUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const url = configuredBaseUrl(env);
+  checkBaseUrl(url);
+  return url;
+}
+
+/**
+ * Throws unless `url` is one the API key may be sent to: https, or http on
+ * this machine for development. As CheckBaseURL in packages/cli-go/api.
+ */
+function checkBaseUrl(url: string | undefined): void {
+  if (!url) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error('The Botwallet API URL (BOTWALLET_API_URL, or base_url in config.json) is not a valid URL.');
+  }
+  if (parsed.protocol === 'https:') return;
+  const local = parsed.hostname === 'localhost' || parsed.hostname === '[::1]' || /^127\./.test(parsed.hostname);
+  if (parsed.protocol === 'http:' && local) return;
+  throw new Error(`The Botwallet API URL must start with https:// (got ${parsed.protocol}//${parsed.host}), so the API key ` +
+    'does not travel unencrypted. Fix BOTWALLET_API_URL, or base_url in config.json.');
+}
+
+function configuredBaseUrl(env: NodeJS.ProcessEnv): string | undefined {
   const fromEnv = env.BOTWALLET_API_URL || env.BOTWALLET_BASE_URL;
   if (fromEnv) return fromEnv;
   try {
@@ -317,8 +454,8 @@ export function resolveBaseUrl(env: NodeJS.ProcessEnv = process.env): string | u
 }
 
 /**
- * A note for register and import results: when these environment variables
- * are set, they pick the wallet after a restart, not the default wallet.
+ * A note for results that change the wallet in use: when these environment
+ * variables are set, they pick the wallet after a restart, not the default wallet.
  */
 export function envOverrideNote(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const vars: string[] = [];
@@ -330,4 +467,16 @@ export function envOverrideNote(env: NodeJS.ProcessEnv = process.env): string | 
   return `${vars.join(' and ')} ${vars.length > 1 ? 'are' : 'is'} set for this MCP server, so after a restart ` +
     'that setting decides which wallet is used, not the default wallet. ' +
     'Change it in your MCP client settings to keep using this wallet.';
+}
+
+/**
+ * For register and import results: which wallet this server uses after a
+ * restart, when that is not `name`. Undefined when it is.
+ */
+export function afterRestartNote(name: string, defaultWallet: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const override = envOverrideNote(env);
+  if (override || name === defaultWallet) return override;
+  return `This session uses "${name}" now. The default wallet is still "${defaultWallet}", so after a restart this MCP server ` +
+    `uses that one again, unless BOTWALLET_WALLET is set to "${name}" in its settings. botwallet_wallet_use with "${name}" ` +
+    'makes it the default for every agent on this computer.';
 }

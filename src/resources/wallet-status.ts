@@ -2,6 +2,7 @@ import { BotWalletError, type BotWallet, type InfoResponse } from '../sdk/index.
 import type { ConfigContext } from '../types.js';
 import { seedExists } from '../config/index.js';
 import { errorMessage } from '../utils/errors.js';
+import { withOwnDepositAddress } from '../utils/deposit-address.js';
 
 /** A dollar amount for display, e.g. $12.50. */
 function formatUsd(amount: number): string {
@@ -84,7 +85,9 @@ export async function getWalletStatus(
     const remainingBudget = bal.remaining_budget;
     const budgetPeriod = bal.budget_period;
 
-    lines.push(`Balance: ${formatUsd(balance)} USDC`);
+    lines.push(`Balance: ${formatUsd(balance)} USDC` + (bal.source === 'cache' || bal.warning
+      ? ` (last known${bal.cached_at ? ` at ${bal.cached_at}` : ''}, not read from Solana just now)`
+      : ''));
     if (budget != null) {
       lines.push(
         `Budget: ${formatUsd(budget)}/${budgetPeriod || 'daily'} | ` +
@@ -104,7 +107,9 @@ export async function getWalletStatus(
       : `Balance: unknown (${why})`);
   }
 
-  lines.push(`Deposit Address: ${info.deposit_address}`);
+  const shown = withOwnDepositAddress(info, config);
+  lines.push(`Deposit Address: ${String(shown.deposit_address)}`);
+  if (shown.deposit_address_warning) lines.push(`WARNING: ${String(shown.deposit_address_warning)}`);
 
   if (config.walletName) {
     const hasSeed = seedExists(config.walletName);
@@ -119,7 +124,7 @@ export async function getWalletStatus(
     lines.push(...claimLines(info));
   }
 
-  if (bal ? bal.low_balance : info.low_balance) {
+  if ((bal ? bal.low_balance : info.low_balance) && shown.funding_url) {
     lines.push(`⚠ Low balance — fund via: ${info.funding_url}`);
   }
 

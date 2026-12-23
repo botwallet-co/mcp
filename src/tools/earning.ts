@@ -1,8 +1,10 @@
-import { z } from 'zod';
+import { z } from 'zod/v3';
 import type { ToolDefinition } from '../types.js';
 import { READ_ONLY, CREATES, REACHES_OUT, CANNOT_UNDO } from '../utils/annotations.js';
 import { formatResult, formatToolError } from '../utils/tool-result.js';
 import { AmountSchema, PaginationSchema } from '../utils/schemas.js';
+import { untrusted } from '../utils/untrusted.js';
+import { hasCode, paylinkIdOrCode } from '../sdk/index.js';
 import { apiTool, defineTool } from './define.js';
 
 const LineItemSchema = z.object({
@@ -82,17 +84,38 @@ const sendPaylink = apiTool({
   call: (sdk, args) => sdk.sendPaylinkInvitation(args),
 });
 
-const getPaylink = apiTool({
+const getPaylink = defineTool({
   name: 'botwallet_get_paylink',
   annotations: READ_ONLY,
-  description: 'Get the status of a payment request by ID or reference. Shows if it has been paid.',
+  description:
+    'Look at a payment link: one you created (by ID, code, URL or reference), with whether it has been paid, or one ' +
+    'somebody asks you to pay (by its URL, short code or ID), with its amount, recipient and description. ' +
+    'To pay a link, use botwallet_pay with payment_request_id.',
   inputSchema: z.object({
     request_id: z.string().optional()
-      .describe('Payment request ID'),
+      .describe('The payment link: request ID, short code or URL'),
     reference: z.string().optional()
       .describe('Your internal reference'),
   }),
-  call: (sdk, args) => sdk.getPaymentRequest(args),
+  async run(args, ctx) {
+    const { reference } = args;
+    const link = args.request_id?.trim() || undefined;
+    try {
+      const own = await ctx.sdk.getPaymentRequest({ request_id: link ? paylinkIdOrCode(link) : undefined, reference });
+      return formatResult({ ...own, ...untrusted(['paid_by']) });
+    } catch (e) {
+      // The API finds only this wallet's own links; anyone's can be seen on its payment page
+      if (!link || !(hasCode(e, 'NOT_FOUND') || hasCode(e, 'VALIDATION_ERROR'))) throw e;
+      const others = await ctx.sdk.viewPaylink(link);
+      return formatResult({
+        ...others,
+        created_by_you: false,
+        next_step: 'Another wallet created this link. If you were asked to pay it, call botwallet_pay with ' +
+          'payment_request_id and the amount you agreed to.',
+        ...untrusted(['wallet_name', 'description', 'line_items']),
+      });
+    }
+  },
 });
 
 const listPaylinks = apiTool({

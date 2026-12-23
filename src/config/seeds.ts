@@ -9,11 +9,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { SOLANA_ADDRESS_PATTERN } from '../solana/message.js';
-import { seedsDir } from './config.js';
-
-function ensureSeedsDir(): void {
-  fs.mkdirSync(seedsDir(), { recursive: true, mode: 0o700 });
-}
+import { ensurePrivateDir, writeNewFile } from './files.js';
+import { seedsDir } from './paths.js';
 
 /**
  * Names come from config.json or from a decrypted .bwlt file. Refuse anything
@@ -41,26 +38,15 @@ export function seedExists(name: string): boolean {
  * replacing an existing file, and removes a partly written file on error.
  */
 function writeNewSeedFile(filePath: string, label: string, mnemonic: string): void {
-  ensureSeedsDir();
-  const content = [
+  ensurePrivateDir(seedsDir());
+  writeNewFile(filePath, [
     '# BotWallet FROST Key Share — DO NOT SHARE',
     `# Wallet: ${label}`,
     `# Created: ${new Date().toISOString()}`,
     '',
     mnemonic,
     '',
-  ].join('\n');
-
-  const fd = fs.openSync(filePath, 'wx', 0o600);
-  try {
-    fs.writeFileSync(fd, content);
-    fs.fsyncSync(fd);
-  } catch (e) {
-    fs.closeSync(fd);
-    fs.rmSync(filePath, { force: true });
-    throw e;
-  }
-  fs.closeSync(fd);
+  ].join('\n'));
 }
 
 /**
